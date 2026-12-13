@@ -35,7 +35,9 @@
   #state { display: flex; align-items: center; gap: 8px; min-width: 0; }
   #dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); flex: none; }
   #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #vitals { display: flex; gap: 20px; }
+  #vitals { display: flex; gap: 20px; align-items: center; }
+  .grp { display: flex; gap: 14px; padding-left: 18px;
+    border-left: 1px solid var(--line); }
   .v { display: flex; align-items: baseline; gap: 5px; }
   .v i { font-style: normal; font-size: 8.5px; letter-spacing: .14em;
     color: var(--dim); text-transform: uppercase; }
@@ -89,7 +91,11 @@
     <div id="vitals">
       <div class="v"><i>Bed</i><b id="vbed">--</b><s id="vbedt">/0</s></div>
       <div class="v"><i>Nozzle</i><b id="vnoz">--</b><s id="vnozt">/0</s></div>
-      <div class="v"><i>Z</i><b id="vz">--</b></div>
+      <div class="grp">
+        <div class="v"><i>X</i><b id="vx">--</b></div>
+        <div class="v"><i>Y</i><b id="vy">--</b></div>
+        <div class="v"><i>Z</i><b id="vz">--</b></div>
+      </div>
     </div>
   </header>
 
@@ -138,6 +144,8 @@
   const vbedt = document.getElementById('vbedt');
   const vnoz = document.getElementById('vnoz');
   const vnozt = document.getElementById('vnozt');
+  const vx = document.getElementById('vx');
+  const vy = document.getElementById('vy');
   const vz = document.getElementById('vz');
   const clines = document.getElementById('clines');
 
@@ -232,7 +240,10 @@
       vbedt.textContent = `/${st.heater_bed?.target ?? 0}`;
       vnoz.textContent = fmt(st.extruder?.temperature);
       vnozt.textContent = `/${st.extruder?.target ?? 0}`;
-      vz.textContent = fmt(st.toolhead?.position?.[2], 2);
+      const pos = st.toolhead?.position || [];
+      vx.textContent = fmt(pos[0], 1);
+      vy.textContent = fmt(pos[1], 1);
+      vz.textContent = fmt(pos[2], 2);
       lastGood = Date.now();
     } catch {
       if (Date.now() - lastGood > 12000) {
