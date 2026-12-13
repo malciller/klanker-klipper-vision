@@ -1,0 +1,13 @@
+api:
+  listen: ":1984"
+rtsp:
+  listen: ":8554"
+webrtc:
+  listen: ":8555"
+  candidates:
+    # - 203.0.113.10:8555   # optional: your host LAN IP for WebRTC
+log:
+  level: info
+streams:
+  printer:
+    - exec:ffmpeg -hide_banner -loglevel error -fflags nobuffer -flags low_delay -buffer_size 2097152 -i udp://127.0.0.1:5011 -c copy -f rtsp {output}

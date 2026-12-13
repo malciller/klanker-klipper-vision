@@ -1,0 +1,7 @@
+[Unit]
+Description=klanker vision watchdog check
+
+[Service]
+Type=oneshot
+Environment=KV_STATE=@KV_DIR@/state.json
+ExecStart=/usr/local/bin/klanker-vision-watchdog

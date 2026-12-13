@@ -1,0 +1,9 @@
+# runtime artifacts
+hls/
+live.mkv
+snapshot.jpg
+state.json
+
+# python
+__pycache__/
+*.pyc

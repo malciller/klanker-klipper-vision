@@ -1,0 +1,6 @@
+[Unit]
+Description=Watchdog for go2rtc producer stalls
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/go2rtc-watchdog.sh

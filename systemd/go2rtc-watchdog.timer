@@ -1,0 +1,9 @@
+[Unit]
+Description=Check go2rtc stream every 30s
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=30
+
+[Install]
+WantedBy=timers.target

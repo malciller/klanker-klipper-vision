@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Printer cam</title>
+<style>
+  /* Standalone health wrapper for the go2rtc player.
+     Mainsail's service:iframe has no failure detection, so this page polls
+     the klanker-vision state (same-origin /cam-state proxy) and shows an
+     offline overlay when the feed goes stale. */
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; overflow: hidden; background: #10141c;
+    color: #e6e8ee; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #stage { position: relative; width: 100%; height: 100%; }
+  #feed { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  #scrim { position: absolute; inset: 0; display: none; place-items: center;
+    background: rgba(8, 10, 15, .78); z-index: 2; }
+  #stage.down #scrim { display: grid; }
+  #badge { position: absolute; top: 8px; left: 8px; z-index: 3; padding: 3px 7px;
+    border-radius: 3px; background: #a33232; font-size: 10px; font-weight: 600;
+    letter-spacing: .7px; text-transform: uppercase; display: none; }
+  #stage.down #badge { display: block; }
+  .box { text-align: center; padding: 16px 22px; max-width: 36ch; }
+  .title { font-size: 15px; font-weight: 600; }
+  .sub { margin-top: 6px; font-size: 12.5px; line-height: 1.5; opacity: .6; }
+  button { margin-top: 14px; padding: 7px 14px; border: 1px solid #39404f;
+    border-radius: 6px; background: #1c2130; color: inherit; font: inherit;
+    font-size: 12.5px; cursor: pointer; }
+  button:hover { background: #242a3a; }
+</style>
+</head>
+<body>
+<div id="stage" class="down">
+  <iframe id="feed" title="Printer camera" allow="autoplay; fullscreen"></iframe>
+  <div id="badge">Offline</div>
+  <div id="scrim">
+    <div class="box">
+      <div class="title" id="title">Checking camera&hellip;</div>
+      <div class="sub" id="sub">Connecting to the printer camera.</div>
+      <button id="retry" hidden>Reconnect</button>
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+  const SRC = 'printer';
+  const host = location.hostname;
+  // MSE keeps playback on the same HTTP path (no UDP/WebRTC candidate needed),
+  // so it works over a LAN or VPN without a WebRTC candidate.
+  const playerUrl = `http://${host}:1984/stream.html?src=${SRC}&mode=mse`;
+  const stateUrl = '/cam-state';
+  const go2rtcUrl = `http://${host}:1984/api/streams?src=${SRC}`;
+  const POLL_MS = 4000;
+
+  const stage = document.getElementById('stage');
+  const feed = document.getElementById('feed');
+  const title = document.getElementById('title');
+  const sub = document.getElementById('sub');
+  const retry = document.getElementById('retry');
+
+  let down = true;
+  let checked = false;
+  let lastReload = 0;
+
+  const getState = async () => {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 3500);
+    try {
+      const res = await fetch(stateUrl, { signal: ac.signal, cache: 'no-store' });
+      if (!res.ok) throw new Error(res.status);
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // go2rtc sends no CORS headers, so only network reachability is testable.
+  const alive = async (url) => {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 3500);
+    try {
+      await fetch(url, { signal: ac.signal, mode: 'no-cors', cache: 'no-store' });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const loadPlayer = () => {
+    lastReload = Date.now();
+    feed.src = `${playerUrl}&t=${lastReload}`;
+  };
+
+  const render = (ok, reason) => {
+    // Any recovery gets a brand new player: go2rtc's producer is tied to the
+    // capture session that just went away, so the old one never resumes.
+    const came_back = checked && down && ok;
+    checked = true;
+    down = !ok;
+    stage.classList.toggle('down', !ok);
+    if (ok) {
+      title.textContent = '';
+      sub.textContent = '';
+      if (came_back) loadPlayer();
+    } else {
+      title.textContent = 'Camera disconnected';
+      sub.textContent = `${reason} Retrying automatically.`;
+      retry.hidden = false;
+    }
+  };
+
+  const check = async () => {
+    const [st, g2ok] = await Promise.allSettled([getState(), alive(go2rtcUrl)]);
+    if (st.status !== 'fulfilled') return render(false, 'Vision pipeline unreachable.');
+    const s = st.value;
+    if (!s.online || !(s.captured_fps > 0)) {
+      const why = s.device_state && s.device_state !== 'device'
+        ? `Phone is ${s.device_state}.`
+        : 'Camera is not sending frames.';
+      return render(false, why);
+    }
+    if (s.frame_age != null && s.frame_age > 10) {
+      return render(false, 'Camera is not sending frames.');
+    }
+    if (g2ok.status !== 'fulfilled' || !g2ok.value) {
+      return render(false, 'Stream server unreachable.');
+    }
+    render(true);
+  };
+
+  retry.addEventListener('click', () => {
+    loadPlayer();
+    check();
+  });
+
+  loadPlayer();
+  check();
+  setInterval(check, POLL_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) check();
+  });
+})();
+</script>
+</body>
+</html>

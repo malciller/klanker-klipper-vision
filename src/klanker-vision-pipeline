@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""
+klanker-vision-pipeline
+
+Supervisor for the Galaxy Z Fold 7 camera feed.
+
+Pipeline:
+    scrcpy --video-source=camera (H.264/MKV)  ->  ffmpeg tee
+        or adb screenrecord (fallback)            |- UDP :5011 (go2rtc / MSE)
+                                                  |- HLS   ($KV_DIR/hls)
+                                                  |- JPEG  ($KV_DIR/snapshot.jpg)
+
+The default source is scrcpy's camera mode: it captures the Fold 7's rear
+camera directly over ADB, so the phone can stay folded/locked and the feed
+does not depend on the screen, keyguard, or camera-app UI.
+
+The screenrecord source is kept as a fallback. It mirrors the display and is
+capped at 180 s per invocation, so the supervisor feeds ffmpeg back-to-back
+segments.
+
+State is published atomically in $KV_DIR/state.json for the watchdog and
+the cam page.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+LOG = logging.getLogger("kv-pipeline")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    stream=sys.stderr,
+)
+
+KV_DIR = Path(os.environ.get("KV_DIR", str(Path.home() / "klanker-vision")))
+HLS_DIR = KV_DIR / "hls"
+STATE_FILE = KV_DIR / "state.json"
+SNAPSHOT_FILE = KV_DIR / "snapshot.jpg"
+FIFO_FILE = KV_DIR / "live.mkv"
+
+ADB = os.environ.get("KV_ADB", shutil.which("adb") or "/usr/bin/adb")
+FFMPEG = os.environ.get("KV_FFMPEG", shutil.which("ffmpeg") or "/usr/bin/ffmpeg")
+SCRCPY = os.environ.get("KV_SCRCPY", "/opt/scrcpy/scrcpy")
+ADB_SERVER = os.environ.get("KV_ADB_SERVER", "")
+SERIAL = os.environ.get("KV_SERIAL", "")
+SOURCE = os.environ.get("KV_SOURCE", "scrcpy").lower()
+UDP = os.environ.get("KV_UDP", "127.0.0.1:5011")
+BITRATE = os.environ.get("KV_BITRATE", "8000000")
+SIZE = os.environ.get("KV_SIZE", "1280x720")
+CAMERA_ID = os.environ.get("KV_CAMERA_ID", "0")
+CAMERA_SIZE = os.environ.get("KV_CAMERA_SIZE", "1920x1080")
+CAMERA_FPS = os.environ.get("KV_CAMERA_FPS", "30")
+SEGMENT_SECONDS = max(30, min(175, int(os.environ.get("KV_SEGMENT_SECONDS", "170"))))
+SNAP_EVERY = max(1, int(os.environ.get("KV_SNAPSHOT_SECONDS", "5")))
+STALL_SECONDS = max(5, int(os.environ.get("KV_STALL_SECONDS", "15")))
+LAUNCH_CAMERA = os.environ.get(
+    "KV_LAUNCH_CAMERA", "0" if SOURCE == "scrcpy" else "1"
+) not in ("0", "false", "no")
+CAMERA_ACTIVITY = os.environ.get("KV_CAMERA_ACTIVITY", "com.sec.android.app.camera/.Camera")
+CAMERA_DISPLAY = os.environ.get("KV_CAMERA_DISPLAY", "")
+UNLOCK_SWIPE = os.environ.get("KV_UNLOCK_SWIPE", "1") not in ("0", "false", "no")
+
+STOP = False
+STREAM_ACTIVE = False
+STARTED_AT = time.time()
+LAST_DATA = 0.0
+LAST_DEVICE_STATE = "none"
+LAST_SERIAL = ""
+
+
+def adb_env() -> dict:
+    env = os.environ.copy()
+    # scrcpy looks for a sibling ./adb first; point it at the system adb.
+    env.setdefault("ADB", ADB)
+    # The phone is attached to a different namespace (PVE host) than this
+    # container. Point the ADB client at the host broker when configured.
+    if ADB_SERVER:
+        env["ADB_SERVER_SOCKET"] = ADB_SERVER
+    env.setdefault("HOME", "/root")
+    # scrcpy is used in headless/record mode; avoid SDL/X11 noise.
+    env.setdefault("XDG_RUNTIME_DIR", "/tmp")
+    env.setdefault("SDL_VIDEODRIVER", "dummy")
+    return env
+
+
+def adb_cmd(*args: str) -> list[str]:
+    cmd = [ADB]
+    if SERIAL:
+        cmd += ["-s", SERIAL]
+    cmd += list(args)
+    return cmd
+
+
+def run_adb(*args: str, timeout: float = 15.0) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            adb_cmd(*args),
+            env=adb_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001 - adb failures are expected
+        return subprocess.CompletedProcess(adb_cmd(*args), 1, "", str(exc))
+
+
+def device_status() -> tuple[str | None, str]:
+    """Return (serial, state) for the first matching ADB device."""
+    global LAST_SERIAL
+    proc = run_adb("devices")
+    for line in proc.stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        if SERIAL and serial != SERIAL:
+            continue
+        LAST_SERIAL = serial
+        return serial, state
+    return None, "none"
+
+
+def write_state(online: bool, device_state: str = LAST_DEVICE_STATE, **extra) -> None:
+    now = time.time()
+    try:
+        snap_age = round(now - SNAPSHOT_FILE.stat().st_mtime, 2)
+    except OSError:
+        snap_age = None
+    if SOURCE == "scrcpy":
+        frame_age = snap_age
+    else:
+        frame_age = round(now - LAST_DATA, 2) if LAST_DATA else None
+    doc = {
+        "online": bool(online),
+        "captured_fps": 30 if online else 0,
+        "source": "Galaxy Z Fold 7",
+        "serial": LAST_SERIAL or None,
+        "device_state": device_state,
+        "frame_age": frame_age,
+        "snapshot_age": snap_age,
+        "updated": now,
+        "pipeline_pid": os.getpid(),
+        "uptime": round(now - STARTED_AT, 1),
+    }
+    doc.update(extra)
+
+    tmp = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(doc) + "\n")
+    os.replace(tmp, STATE_FILE)
+
+
+def state_loop() -> None:
+    """Publish state once per second, independently of the relay."""
+    while not STOP:
+        now = time.time()
+        online = False
+        if STREAM_ACTIVE:
+            if SOURCE == "scrcpy":
+                try:
+                    online = (now - SNAPSHOT_FILE.stat().st_mtime) < (SNAP_EVERY * 4 + 5)
+                except OSError:
+                    online = False
+            elif LAST_DATA and (now - LAST_DATA) < 10:
+                try:
+                    online = (now - SNAPSHOT_FILE.stat().st_mtime) < (SNAP_EVERY * 4 + 5)
+                except OSError:
+                    online = False
+        write_state(online, LAST_DEVICE_STATE)
+        time.sleep(1)
+
+
+def setup_device() -> None:
+    """Best-effort phone prep. Never fatal: the stream can still work."""
+    if SOURCE == "scrcpy":
+        # Camera mode is independent of the display/keyguard. Do not wake or
+        # launch the camera app: that would fight scrcpy for the camera.
+        LOG.info("scrcpy camera source: no screen interaction needed")
+        # Release the camera if Samsung's camera app is holding it.
+        run_adb("shell", "am", "force-stop", "com.sec.android.app.camera")
+        return
+    LOG.info("preparing phone (wake / stay-on / camera)")
+    run_adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+    run_adb("shell", "wm", "dismiss-keyguard")
+    if UNLOCK_SWIPE:
+        # Harmless on an unlocked phone; only works for a swipe lock.
+        run_adb("shell", "input", "swipe", "540", "2000", "540", "500", "250")
+    run_adb("shell", "settings", "put", "global", "stay_on_while_plugged_in", "3")
+    run_adb("shell", "settings", "put", "system", "screen_off_timeout", "2147483647")
+
+    if not LAUNCH_CAMERA:
+        return
+
+    # Samsung's STILL_IMAGE_CAMERA intent resolves to AssistantActionActivity,
+    # not the viewfinder. Launch the real camera activity first, then fall back
+    # to the launcher activity and finally the generic intent.
+    display_args = ["--display", CAMERA_DISPLAY] if CAMERA_DISPLAY else []
+    if CAMERA_ACTIVITY:
+        proc = run_adb("shell", "am", "start", "-W", *display_args, "-n", CAMERA_ACTIVITY)
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        if proc.returncode == 0 and "Error" not in out:
+            LOG.info("launched camera activity %s", CAMERA_ACTIVITY)
+            return
+        LOG.warning("camera activity launch failed: %s", out[:300])
+
+    resolved = run_adb(
+        "shell",
+        "cmd",
+        "package",
+        "resolve-activity",
+        "--brief",
+        "-a",
+        "android.intent.action.MAIN",
+        "-c",
+        "android.intent.category.LAUNCHER",
+        "com.sec.android.app.camera",
+    )
+    activity = ""
+    for line in (resolved.stdout or "").splitlines():
+        line = line.strip()
+        if "/" in line and not line.startswith("priority"):
+            activity = line
+    if activity:
+        LOG.info("launching launcher camera activity %s", activity)
+        run_adb("shell", "am", "start", "-W", *display_args, "-n", activity)
+    else:
+        LOG.info("launching camera via STILL_IMAGE_CAMERA intent")
+        run_adb(
+            "shell",
+            "am",
+            "start",
+            "-W",
+            *display_args,
+            "-a",
+            "android.media.action.STILL_IMAGE_CAMERA",
+        )
+
+
+def start_ffmpeg() -> subprocess.Popen:
+    udp_url = f"udp://{UDP}?pkt_size=1316&buffer_size=2097152"
+    if SOURCE == "scrcpy":
+        fflags = "+genpts"
+        input_args = ["-f", "matroska", "-i", str(FIFO_FILE)]
+    else:
+        fflags = "nobuffer+genpts"
+        input_args = ["-f", "h264", "-i", "pipe:0"]
+    cmd = [
+        FFMPEG,
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-y",
+        "-fflags",
+        fflags,
+        "-flags",
+        "low_delay",
+        "-analyzeduration",
+        "1000000",
+        "-probesize",
+        "2000000",
+        *input_args,
+        # 1) low-latency copy for go2rtc
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "copy",
+        "-f",
+        "mpegts",
+        "-mpegts_flags",
+        "+resend_headers",
+        udp_url,
+        # 2) HLS for the health probe / direct clients
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "copy",
+        "-f",
+        "hls",
+        "-hls_time",
+        "1",
+        "-hls_list_size",
+        "6",
+        "-hls_flags",
+        "delete_segments+omit_endlist",
+        "-hls_segment_filename",
+        str(HLS_DIR / "seg%05d.ts"),
+        str(HLS_DIR / "index.m3u8"),
+        # 3) fresh JPEG for klanker-timelapse
+        "-map",
+        "0:v:0",
+        "-vf",
+        f"fps=1/{SNAP_EVERY},scale=1280:-2",
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "4",
+        "-update",
+        "1",
+        str(SNAPSHOT_FILE),
+    ]
+    LOG.info("starting ffmpeg")
+    return subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=None,
+        bufsize=0,
+        start_new_session=True,
+    )
+
+
+def start_screenrecord() -> subprocess.Popen:
+    cmd = adb_cmd(
+        "exec-out",
+        "screenrecord",
+        "--output-format=h264",
+        "--bit-rate",
+        BITRATE,
+        "--time-limit",
+        str(SEGMENT_SECONDS),
+    )
+    if SIZE:
+        cmd += ["--size", SIZE]
+    cmd += ["-"]
+    LOG.info("starting screenrecord (limit %ss, size %s)", SEGMENT_SECONDS, SIZE or "native")
+    return subprocess.Popen(
+        cmd,
+        env=adb_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=None,
+        bufsize=0,
+        start_new_session=True,
+    )
+
+
+def start_scrcpy() -> subprocess.Popen:
+    cmd = [
+        SCRCPY,
+        "--video-source=camera",
+        f"--camera-id={CAMERA_ID}",
+        f"--camera-size={CAMERA_SIZE}",
+        f"--camera-fps={CAMERA_FPS}",
+        f"--video-bit-rate={BITRATE}",
+        "--video-codec-options=i-frame-interval=1",
+        "--no-window",
+        "--no-audio",
+        f"--record={FIFO_FILE}",
+        "--record-format=mkv",
+    ]
+    LOG.info(
+        "starting scrcpy camera %s (%s @ %sfps) -> %s",
+        CAMERA_ID,
+        CAMERA_SIZE,
+        CAMERA_FPS,
+        FIFO_FILE,
+    )
+    return subprocess.Popen(
+        cmd,
+        env=adb_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=None,
+        start_new_session=True,
+    )
+
+
+def stop_proc(proc: subprocess.Popen | None, name: str) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    LOG.info("stopping %s (pid %s)", name, proc.pid)
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def relay(rec: subprocess.Popen, ff: subprocess.Popen) -> None:
+    """Copy screenrecord stdout into ffmpeg stdin. Returns on hang/EOF."""
+    global LAST_DATA
+    if rec.stdout is None or ff.stdin is None:
+        return
+    src_fd = rec.stdout.fileno()
+    dst_fd = ff.stdin.fileno()
+    last_progress = time.time()
+
+    while not STOP:
+        if ff.poll() is not None:
+            LOG.warning("ffmpeg exited (code %s)", ff.returncode)
+            return
+        try:
+            ready, _, _ = select.select([src_fd], [], [], 2.0)
+        except (OSError, ValueError):
+            return
+        if not ready:
+            if time.time() - last_progress > STALL_SECONDS:
+                LOG.warning("no video data for %ss; restarting screenrecord", STALL_SECONDS)
+                return
+            continue
+        try:
+            chunk = os.read(src_fd, 65536)
+        except OSError:
+            return
+        if not chunk:
+            return
+        view = memoryview(chunk)
+        while view:
+            if ff.poll() is not None:
+                return
+            try:
+                written = os.write(dst_fd, view)
+            except (BrokenPipeError, OSError):
+                LOG.warning("ffmpeg stdin closed while writing")
+                return
+            if written <= 0:
+                return
+            view = view[written:]
+        LAST_DATA = time.time()
+        last_progress = LAST_DATA
+
+
+def shutdown_handler(signum, _frame) -> None:
+    global STOP
+    LOG.info("received signal %s; shutting down", signum)
+    STOP = True
+
+
+def main() -> int:
+    global LAST_DEVICE_STATE, STREAM_ACTIVE, LAST_DATA, SOURCE, LAUNCH_CAMERA
+    signal.signal(signal.SIGTERM, shutdown_handler)
+    signal.signal(signal.SIGINT, shutdown_handler)
+
+    KV_DIR.mkdir(parents=True, exist_ok=True)
+    HLS_DIR.mkdir(parents=True, exist_ok=True)
+    if SOURCE == "scrcpy" and not Path(SCRCPY).exists():
+        LOG.error("scrcpy not found at %s; falling back to screenrecord", SCRCPY)
+        SOURCE = "screenrecord"
+        LAUNCH_CAMERA = True
+    threading.Thread(target=state_loop, name="kv-state", daemon=True).start()
+
+    ff: subprocess.Popen | None = None
+    rec: subprocess.Popen | None = None
+    sc: subprocess.Popen | None = None
+    prepared_serial = ""
+    last_device_log = 0.0
+    next_server_retry = 0.0
+
+    try:
+        while not STOP:
+            serial, state = device_status()
+            LAST_DEVICE_STATE = state
+            if state != "device":
+                STREAM_ACTIVE = False
+                if time.time() - last_device_log > 30:
+                    LOG.warning("waiting for ADB device (state=%s)", state)
+                    last_device_log = time.time()
+                # A stale adb server is a common cause of a missing device;
+                # recycle it occasionally (but never while unauthorized).
+                if state == "none" and time.time() > next_server_retry:
+                    run_adb("kill-server", timeout=10)
+                    run_adb("start-server", timeout=20)
+                    next_server_retry = time.time() + 60
+                time.sleep(3)
+                continue
+
+            next_server_retry = 0.0
+            if serial and serial != prepared_serial:
+                setup_device()
+                prepared_serial = serial or ""
+
+            if SOURCE == "scrcpy":
+                # Camera mode: scrcpy writes a live Matroska stream into a
+                # FIFO; ffmpeg reads it and produces UDP/HLS/JPEG. Both
+                # processes are restarted together, because closing the FIFO
+                # writer makes ffmpeg exit.
+                try:
+                    FIFO_FILE.unlink()
+                except FileNotFoundError:
+                    pass
+                os.mkfifo(FIFO_FILE, 0o600)
+                try:
+                    SNAPSHOT_FILE.unlink()
+                except FileNotFoundError:
+                    pass
+                ff = start_ffmpeg()
+                sc = start_scrcpy()
+                STREAM_ACTIVE = True
+                while not STOP and ff.poll() is None and sc.poll() is None:
+                    time.sleep(1)
+                STREAM_ACTIVE = False
+                stop_proc(sc, "scrcpy")
+                stop_proc(ff, "ffmpeg")
+                sc_rc = sc.returncode
+                ff_rc = ff.returncode
+                ff = None
+                if STOP:
+                    break
+                if sc_rc not in (None, 0):
+                    LOG.warning("scrcpy exited with code %s", sc_rc)
+                    # Re-run setup on the next attempt so the camera app is
+                    # force-stopped if it grabbed the device.
+                    prepared_serial = ""
+                if ff_rc not in (None, 0):
+                    LOG.warning("ffmpeg exited with code %s", ff_rc)
+                time.sleep(2)
+                continue
+
+            if ff is None or ff.poll() is not None:
+                ff = start_ffmpeg()
+
+            rec = start_screenrecord()
+            LAST_DATA = 0.0
+            STREAM_ACTIVE = True
+            relay(rec, ff)
+            STREAM_ACTIVE = False
+            try:
+                rec.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+            if rec.poll() is None:
+                stop_proc(rec, "screenrecord")
+            # The device-side screenrecord is a child of an adb shell; make
+            # sure a killed client does not leave a rogue recorder behind.
+            run_adb("shell", "pkill", "-f", "screenrecord", timeout=5)
+            if STOP:
+                break
+            if rec.returncode not in (None, 0):
+                LOG.warning("screenrecord exited with code %s", rec.returncode)
+            time.sleep(1)
+    finally:
+        STREAM_ACTIVE = False
+        stop_proc(sc, "scrcpy")
+        stop_proc(rec, "screenrecord")
+        stop_proc(ff, "ffmpeg")
+        run_adb("shell", "pkill", "-f", "screenrecord", timeout=5)
+        write_state(False, LAST_DEVICE_STATE)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

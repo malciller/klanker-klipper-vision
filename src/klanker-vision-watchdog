@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Restart klanker-vision when the Fold 7 feed flatlines.
+
+Run from a systemd timer every 2 minutes. Three consecutive failures
+(about 6 minutes) trigger a restart. This only ever touches the vision
+unit, never Klipper or Moonraker.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+STATE = Path(os.environ.get("KV_STATE", str(Path.home() / "klanker-vision" / "state.json")))
+COUNT = Path(os.environ.get("KV_WATCHDOG_COUNT", "/run/klanker-vision-watchdog.count"))
+THRESHOLD = int(os.environ.get("KV_WATCHDOG_THRESHOLD", "3"))
+ADB = os.environ.get("KV_ADB", "adb")
+ADB_SERVER = os.environ.get("KV_ADB_SERVER", "")
+
+
+def log(msg: str) -> None:
+    print(f"kv-watchdog: {msg}", flush=True)
+
+
+def adb_env() -> dict:
+    env = os.environ.copy()
+    if ADB_SERVER:
+        env["ADB_SERVER_SOCKET"] = ADB_SERVER
+    env.setdefault("HOME", "/root")
+    return env
+
+
+def adb_wake() -> None:
+    for args in (
+        ["shell", "input", "keyevent", "KEYCODE_WAKEUP"],
+        ["shell", "settings", "put", "global", "stay_on_while_plugged_in", "3"],
+    ):
+        subprocess.run(
+            [ADB, *args],
+            env=adb_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+
+
+def read_state() -> dict | None:
+    try:
+        return json.loads(STATE.read_text())
+    except Exception:
+        return None
+
+
+def healthy() -> tuple[bool, str]:
+    now = time.time()
+    doc = read_state()
+    if not doc:
+        return False, "state.json missing/unreadable"
+    updated = now - float(doc.get("updated") or 0)
+    if updated > 15:
+        return False, f"state stale ({updated:.0f}s)"
+    if not doc.get("online"):
+        return False, f"offline (device={doc.get('device_state')})"
+    frame_age = doc.get("frame_age")
+    if frame_age is None or float(frame_age) > 10:
+        return False, f"no frames ({frame_age})"
+    snap_age = doc.get("snapshot_age")
+    if snap_age is None or float(snap_age) > 45:
+        return False, f"snapshot stale ({snap_age})"
+    return True, f"healthy (frame_age={frame_age}s)"
+
+
+def main() -> int:
+    count = 0
+    try:
+        count = int(COUNT.read_text().strip())
+    except Exception:
+        pass
+
+    ok, reason = healthy()
+    if ok:
+        if count:
+            log(f"feed recovered: {reason}; resetting counter")
+        count = 0
+    else:
+        doc = read_state() or {}
+        if doc.get("device_state") == "unauthorized":
+            # Restarting cannot accept the USB-debugging prompt for the user.
+            log("phone is unauthorized; waiting for the on-device Allow prompt")
+            count = 0
+        else:
+            count += 1
+            log(f"feed not healthy: {reason} ({count}/{THRESHOLD})")
+
+    COUNT.parent.mkdir(parents=True, exist_ok=True)
+    COUNT.write_text(str(count))
+
+    if count >= THRESHOLD:
+        log("restarting klanker-vision")
+        adb_wake()
+        subprocess.run(
+            ["systemctl", "restart", "klanker-vision"],
+            check=False,
+            timeout=60,
+        )
+        time.sleep(20)
+        ok, reason = healthy()
+        if ok:
+            log(f"restart recovered: {reason}")
+            COUNT.write_text("0")
+        else:
+            log(f"restart did not recover: {reason}; will retry")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

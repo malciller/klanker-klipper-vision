@@ -1,0 +1,36 @@
+server {
+    listen 8080;
+    listen [::]:8080;
+    server_name _;
+
+    root @KV_DIR@;
+    index state.json;
+
+    add_header Access-Control-Allow-Origin "*" always;
+    add_header Cache-Control "no-store" always;
+
+    # Watchdog / cam-page health
+    location = /state {
+        default_type application/json;
+        try_files /state.json =404;
+    }
+
+    # klanker-timelapse pulls this every N seconds while printing
+    location = /snapshot {
+        default_type image/jpeg;
+        try_files /snapshot.jpg =404;
+    }
+
+    # Optional direct HLS client (the cam page normally uses go2rtc MSE)
+    location /hls/ {
+        types {
+            application/vnd.apple.mpegurl m3u8;
+            video/mp2t ts;
+        }
+        try_files $uri =404;
+    }
+
+    location / {
+        try_files $uri =404;
+    }
+}

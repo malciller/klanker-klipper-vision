@@ -1,0 +1,28 @@
+[Unit]
+Description=Klanker Vision - Galaxy Z Fold 7 camera pipeline
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+UMask=0022
+Environment=KV_DIR=@KV_DIR@
+Environment=KV_SOURCE=scrcpy
+Environment=KV_CAMERA_ID=0
+Environment=KV_CAMERA_SIZE=1920x1080
+Environment=KV_CAMERA_FPS=30
+Environment=KV_SIZE=1280x720
+Environment=KV_BITRATE=8000000
+Environment=KV_SEGMENT_SECONDS=170
+Environment=KV_SNAPSHOT_SECONDS=5
+ExecStart=/usr/local/bin/klanker-vision-pipeline
+ExecStopPost=-/usr/bin/adb kill-server
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
