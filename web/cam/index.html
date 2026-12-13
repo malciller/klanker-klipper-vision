@@ -8,7 +8,9 @@
   /* Standalone health wrapper for the go2rtc player.
      Mainsail's service:iframe has no failure detection, so this page polls
      the klanker-vision state (same-origin /cam-state proxy) and shows an
-     offline overlay when the feed goes stale. */
+     offline overlay when the feed goes stale.
+     It also overlays live printer status and a G-code console, polled from
+     Moonraker through the same-origin /printer and /server proxies. */
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; overflow: hidden; background: #10141c;
@@ -29,6 +31,27 @@
     border-radius: 6px; background: #1c2130; color: inherit; font: inherit;
     font-size: 12.5px; cursor: pointer; }
   button:hover { background: #242a3a; }
+
+  /* ---- live status overlays ---- */
+  #overlays { position: absolute; inset: 0; z-index: 4; pointer-events: none;
+    display: flex; flex-direction: column; justify-content: flex-end; }
+  #console { margin: 0 10px 8px; max-width: 62ch; max-height: 132px;
+    overflow: hidden; padding: 7px 9px; border-radius: 6px;
+    background: rgba(8, 10, 15, .62); border: 1px solid rgba(255,255,255,.06);
+    font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    backdrop-filter: blur(2px); }
+  #console .cmd { color: #8ee6ff; }
+  #console .resp { color: #7d8797; }
+  #console .err { color: #ff8f8f; }
+  #hud { padding: 7px 10px 9px; background: linear-gradient(rgba(8,10,15,0),
+    rgba(8,10,15,.78) 18%); }
+  #status { font-size: 14px; font-weight: 600; letter-spacing: .2px;
+    text-shadow: 0 1px 2px #000; }
+  #vitals { margin-top: 2px; font: 11.5px ui-monospace, SFMono-Regular, Menlo,
+    Consolas, monospace; color: #b9c2d0; text-shadow: 0 1px 2px #000; }
+  #bar { margin-top: 6px; height: 3px; border-radius: 2px;
+    background: rgba(255,255,255,.14); overflow: hidden; }
+  #barfill { height: 100%; width: 0; background: #4aa3ff; transition: width .4s linear; }
 </style>
 </head>
 <body>
@@ -42,6 +65,14 @@
       <button id="retry" hidden>Reconnect</button>
     </div>
   </div>
+  <div id="overlays">
+    <div id="console"></div>
+    <div id="hud">
+      <div id="status">Waiting for printer&hellip;</div>
+      <div id="vitals"></div>
+      <div id="bar"><div id="barfill"></div></div>
+    </div>
+  </div>
 </div>
 <script>
 (() => {
@@ -51,14 +82,22 @@
   // so it works over a LAN or VPN without a WebRTC candidate.
   const playerUrl = `http://${host}:1984/stream.html?src=${SRC}&mode=mse`;
   const stateUrl = '/cam-state';
+  const printerUrl = '/printer/objects/query?print_stats&virtual_sdcard&toolhead' +
+    '&heater_bed&extruder&idle_timeout&display_status';
+  const gcodeUrl = '/server/gcode_store?count=24';
   const go2rtcUrl = `http://${host}:1984/api/streams?src=${SRC}`;
   const POLL_MS = 4000;
+  const OVERLAY_MS = 2000;
 
   const stage = document.getElementById('stage');
   const feed = document.getElementById('feed');
   const title = document.getElementById('title');
   const sub = document.getElementById('sub');
   const retry = document.getElementById('retry');
+  const statusEl = document.getElementById('status');
+  const vitalsEl = document.getElementById('vitals');
+  const barFill = document.getElementById('barfill');
+  const consoleEl = document.getElementById('console');
 
   let down = true;
   let checked = false;
@@ -132,6 +171,83 @@
     render(true);
   };
 
+  // ---- printer status ----
+  const fmt = (v, n = 1) => (v == null || Number.isNaN(v)) ? '--' : v.toFixed(n);
+
+  const describe = (st) => {
+    const p = st.print_stats || {};
+    const vs = st.virtual_sdcard || {};
+    const bed = st.heater_bed || {};
+    const ext = st.extruder || {};
+    const msg = (st.display_status || {}).message;
+    const state = p.state || 'unknown';
+    const pct = ((vs.progress || 0) * 100);
+
+    if (state === 'printing') {
+      return { text: `Printing ${p.filename || ''} — ${pct.toFixed(1)}%`, pct };
+    }
+    if (state === 'paused') return { text: 'Paused', pct };
+    if (state === 'complete') return { text: `Print complete — ${p.filename || ''}`, pct: 100 };
+    if (state === 'cancelled') return { text: `Print cancelled — ${p.filename || ''}`, pct: 0 };
+    if (state === 'error') return { text: `Printer error${msg ? ': ' + msg : ''}`, pct: 0 };
+
+    const bedOn = (bed.target || 0) > 0;
+    const extOn = (ext.target || 0) > 0;
+    if (bedOn || extOn) {
+      const bedAt = !bedOn || Math.abs((bed.temperature || 0) - bed.target) < 1.5;
+      const extAt = !extOn || Math.abs((ext.temperature || 0) - ext.target) < 3;
+      const parts = [];
+      if (bedOn) parts.push(`bed ${fmt(bed.temperature)}/${bed.target}`);
+      if (extOn) parts.push(`nozzle ${fmt(ext.temperature)}/${ext.target}`);
+      const head = (bedAt && extAt) ? 'At temperature — soak / idle' : 'Heating';
+      return { text: `${head} — ${parts.join('  ')}`, pct: 0 };
+    }
+    return { text: msg || 'Idle', pct: 0 };
+  };
+
+  let lastGood = 0;
+  const pollPrinter = async () => {
+    try {
+      const res = await fetch(printerUrl, { cache: 'no-store' });
+      if (!res.ok) throw new Error(res.status);
+      const j = await res.json();
+      const st = j.result.status;
+      const d = describe(st);
+      statusEl.textContent = d.text;
+      barFill.style.width = `${Math.max(0, Math.min(100, d.pct))}%`;
+      const z = (st.toolhead && st.toolhead.position) ? st.toolhead.position[2] : null;
+      vitalsEl.textContent =
+        `bed ${fmt(st.heater_bed?.temperature)}/${st.heater_bed?.target ?? 0}  ` +
+        `nozzle ${fmt(st.extruder?.temperature)}/${st.extruder?.target ?? 0}  ` +
+        `z ${fmt(z, 2)}`;
+      lastGood = Date.now();
+    } catch {
+      if (Date.now() - lastGood > 12000) {
+        statusEl.textContent = 'Printer link lost';
+        vitalsEl.textContent = '';
+      }
+    }
+  };
+
+  // ---- gcode console ----
+  const esc = (s) => s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  const pollGcode = async () => {
+    try {
+      const res = await fetch(gcodeUrl, { cache: 'no-store' });
+      if (!res.ok) return;
+      const j = await res.json();
+      const store = (j.result && j.result.gcode_store) || [];
+      const lines = store.slice(-7).map(e => {
+        const m = e.message || '';
+        let cls = 'cmd';
+        if (m.startsWith('//')) cls = 'resp';
+        else if (m.startsWith('!!') || m.startsWith('Error')) cls = 'err';
+        return `<div class="${cls}">${esc(m)}</div>`;
+      });
+      consoleEl.innerHTML = lines.join('');
+    } catch { /* leave last console content */ }
+  };
+
   retry.addEventListener('click', () => {
     loadPlayer();
     check();
@@ -140,8 +256,10 @@
   loadPlayer();
   check();
   setInterval(check, POLL_MS);
+  setInterval(pollPrinter, OVERLAY_MS);
+  setInterval(pollGcode, OVERLAY_MS);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) check();
+    if (!document.hidden) { check(); pollPrinter(); pollGcode(); }
   });
 })();
 </script>
