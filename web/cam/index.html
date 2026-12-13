@@ -187,8 +187,6 @@
       return { text: `Printing ${p.filename || ''} — ${pct.toFixed(1)}%`, pct };
     }
     if (state === 'paused') return { text: 'Paused', pct };
-    if (state === 'complete') return { text: `Print complete — ${p.filename || ''}`, pct: 100 };
-    if (state === 'cancelled') return { text: `Print cancelled — ${p.filename || ''}`, pct: 0 };
     if (state === 'error') return { text: `Printer error${msg ? ': ' + msg : ''}`, pct: 0 };
 
     const bedOn = (bed.target || 0) > 0;
@@ -199,9 +197,13 @@
       const parts = [];
       if (bedOn) parts.push(`bed ${fmt(bed.temperature)}/${bed.target}`);
       if (extOn) parts.push(`nozzle ${fmt(ext.temperature)}/${ext.target}`);
-      const head = (bedAt && extAt) ? 'At temperature — soak / idle' : 'Heating';
+      const busy = (st.idle_timeout || {}).state === 'Printing';
+      const head = busy ? 'Busy — homing / probing'
+        : (bedAt && extAt) ? 'At temperature — soak / idle' : 'Heating';
       return { text: `${head} — ${parts.join('  ')}`, pct: 0 };
     }
+    if (state === 'complete') return { text: `Print complete — ${p.filename || ''}`, pct: 100 };
+    if (state === 'cancelled') return { text: `Print cancelled — ${p.filename || ''}`, pct: 0 };
     return { text: msg || 'Idle', pct: 0 };
   };
 
