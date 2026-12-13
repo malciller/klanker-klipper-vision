@@ -131,6 +131,13 @@ def device_status() -> tuple[str | None, str]:
     return None, "none"
 
 
+def mask_serial(serial):
+    """Only the last 4 characters leave the process (state.json is public)."""
+    if not serial:
+        return None
+    return "*" * max(0, len(serial) - 4) + serial[-4:]
+
+
 def write_state(online: bool, device_state: str = LAST_DEVICE_STATE, **extra) -> None:
     now = time.time()
     try:
@@ -145,7 +152,7 @@ def write_state(online: bool, device_state: str = LAST_DEVICE_STATE, **extra) ->
         "online": bool(online),
         "captured_fps": 30 if online else 0,
         "source": "Galaxy Z Fold 7",
-        "serial": LAST_SERIAL or None,
+        "serial": mask_serial(LAST_SERIAL),
         "device_state": device_state,
         "frame_age": frame_age,
         "snapshot_age": snap_age,
