@@ -1,78 +1,160 @@
 # klanker-klipper-vision
 
-Camera pipeline and watchdogs for a Klipper/Moonraker 3D printer on a small
-LXC. It turns an Android phone into the
-printer camera without any screen interaction: scrcpy runs in headless camera
-mode, ffmpeg re-muxes the H.264 into three outputs, and everything else watches
-those outputs for staleness.
+## 1. Purpose
+
+Provide a live camera feed and a health endpoint for a Klipper/Moonraker
+printer, using an Android phone as the sensor. The phone stays folded and
+locked; no screen interaction is required.
+
+## 2. Scope
+
+This is an overlay on an existing Klipper/Moonraker installation. It adds
+camera ingestion, three output paths, and a watchdog set. It does not modify
+`printer.cfg`, Klipper, Moonraker, or the print job path, and it holds no state
+the printer needs. Removing the units and the nginx site returns the host to
+its prior state.
+
+## 3. Architecture
 
 ```
-scrcpy --video-source=camera (H.264 / Matroska FIFO)
-  └─ ffmpeg tee
-       ├─ MPEG-TS → udp://127.0.0.1:5011   (go2rtc → MSE / WebRTC / RTSP)
-       ├─ HLS      → $KV_DIR/hls           (2 s segments, 6-segment window)
-       └─ MJPEG    → $KV_DIR/snapshot.jpg  (1 frame / 5 s)
-  state.json: online, captured_fps, device_state, frame_age, snapshot_age …
+phone camera (scrcpy, H.264 in Matroska FIFO)
+  |
+  +-- ffmpeg tee
+        +-- MPEG-TS  udp://127.0.0.1:5011  ->  go2rtc  ->  MSE / WebRTC / RTSP
+        +-- HLS      $KV_DIR/hls           (2 s segments, 6 segment window)
+        +-- MJPEG    $KV_DIR/snapshot.jpg  (1 frame / 5 s)
+  |
+  +-- state.json   online, captured_fps, device_state, frame_age, snapshot_age
 ```
 
-nginx (`nginx/klanker-klipper-vision`) listens on **:8080** and serves the same
-directory statically: `/state` → `state.json`, `/snapshot` → `snapshot.jpg`,
-`/hls/` → the HLS playlist. The cam tab embeds
-go2rtc's player (MSE) and health-checks `/cam-state`.
+nginx serves `$KV_DIR` on port 8080: `/state`, `/snapshot`, `/hls/`.
 
-## Components
-
-| file | role |
-|---|---|
-| `src/klanker-klipper-vision-pipeline` | supervisor: adb/device handling, scrcpy or screenrecord source, ffmpeg tee, state publishing, HLS/JPEG cadence |
-| `src/klanker-klipper-vision-watchdog` | oneshot check called by a 2-minute timer; restarts the pipeline after 3 consecutive stale states |
-| `src/go2rtc-watchdog.sh` | oneshot check called every 30 s; restarts go2rtc when consumers are attached but the producer byte counter stops advancing |
-| `systemd/klanker-klipper-vision.service.in` | the pipeline unit (root, `KV_*` environment) |
-| `systemd/klanker-klipper-vision-watchdog.{service,timer}` | staleness watchdog |
-| `systemd/go2rtc.service.in` | go2rtc on :1984 (API), :8554 (RTSP), :8555 (WebRTC) |
-| `systemd/go2rtc-watchdog.{service,timer}` | producer-stall watchdog |
-| `go2rtc/go2rtc.yaml` | stream `printer` = `exec:ffmpeg -i udp://127.0.0.1:5011 -c copy -f rtsp {output}` |
-| `web/cam/index.html` | standalone cam page: go2rtc MSE player + state/health wrapper |
-| `nginx/klanker-klipper-vision` | :8080 static API for `/state`, `/snapshot`, `/hls/` |
-
-## Environment (pipeline unit)
-
-| var | default | meaning |
+| Port | Service | Use |
 |---|---|---|
-| `KV_DIR` | `~/klanker-klipper-vision` | runtime dir: `state.json`, `snapshot.jpg`, `hls/`, `live.mkv` |
-| `KV_SOURCE` | `scrcpy` | `scrcpy` (camera) or `screenrecord` (display mirror fallback) |
-| `KV_CAMERA_ID` | `0` | Camera2 id; `0` is the **logical** rear camera |
-| `KV_CAMERA_SIZE` / `KV_CAMERA_FPS` | `1920x1080` / `30` | sensor capture |
-| `KV_SIZE` | `1280x720` | output scale for UDP/HLS |
-| `KV_BITRATE` | `8000000` | H.264 bitrate (phone-side encoder) |
+| 8080 | nginx | state, snapshot, HLS playlist |
+| 1984 | go2rtc | API and stream list |
+| 8554 | go2rtc | RTSP |
+| 8555 | go2rtc | WebRTC |
+| 5011/udp | localhost only | pipeline to go2rtc |
+
+## 4. Requirements
+
+- Linux host with systemd and root access. A small LXC is sufficient.
+- `adb`, `ffmpeg`, `python3`, `nginx`.
+- scrcpy extracted at `/opt/scrcpy/scrcpy`.
+- go2rtc binary and config at `~/go2rtc/go2rtc` and `~/go2rtc/go2rtc.yaml`.
+- Android phone with USB debugging enabled, USB passed through to the host.
+
+The pipeline needs no GPU. All video paths are `-c:v copy`; the phone encodes.
+
+## 5. Installation
+
+1. Install the packages.
+
+   ```sh
+   apt install -y ffmpeg adb nginx python3
+   ```
+
+2. Extract scrcpy to `/opt/scrcpy`. Release tarballs do not require FUSE.
+
+3. Place go2rtc and its config. The unit reads the config from this fixed path,
+   so `install.sh` does not copy it.
+
+   ```sh
+   mkdir -p ~/go2rtc
+   cp go2rtc/go2rtc.yaml ~/go2rtc/go2rtc.yaml
+   cp /path/to/go2rtc ~/go2rtc/go2rtc
+   ```
+
+4. Connect the phone and authorize it.
+
+   ```sh
+   adb devices        # state must read "device", not "unauthorized"
+   ```
+
+5. Install the services from the repo root.
+
+   ```sh
+   sudo ./install.sh
+   ```
+
+   `install.sh` renders the units and the nginx site from the invoking user,
+   creates the `/usr/local` symlinks, enables the two timers, restarts the
+   pipeline, and reloads nginx. Re-running it is safe and converges on one
+   installed copy.
+
+   To run the pipeline as root with a non-root home, as on the reference host:
+
+   ```sh
+   sudo KV_USER=root KV_HOME=/home/<user> ./install.sh
+   ```
+
+## 6. Configuration
+
+Set these in the unit's `Environment=` lines, or override the whole set with
+`KV_*` in a drop-in.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `KV_DIR` | `~/klanker-klipper-vision` | runtime dir: state, snapshot, HLS, FIFO |
+| `KV_SOURCE` | `scrcpy` | `scrcpy` (camera) or `screenrecord` (display fallback) |
+| `KV_CAMERA_ID` | `0` | Camera2 id; `0` is the logical rear camera |
+| `KV_CAMERA_SIZE` | `1920x1080` | sensor capture |
+| `KV_CAMERA_FPS` | `30` | sensor capture |
+| `KV_SIZE` | `1280x720` | output scale |
+| `KV_BITRATE` | `8000000` | phone-side encoder bitrate |
 | `KV_SNAPSHOT_SECONDS` | `5` | JPEG cadence |
-| `KV_SEGMENT_SECONDS` | `170` | screenrecord segment cap (fallback only) |
-| `KV_UDP` | `127.0.0.1:5011` | go2rtc input |
-| `KV_STALL_SECONDS` | `15` | "no data" threshold before a restart |
+| `KV_STALL_SECONDS` | `15` | no-data threshold before restart |
+| `KV_SERIAL` | unset | pin one device when several are attached |
 
-Other knobs read by the pipeline: `KV_SERIAL`, `KV_SCRCPY`, `KV_ADB`,
-`KV_FFMPEG`, `KV_ADB_SERVER`, `KV_LAUNCH_CAMERA`, `KV_CAMERA_ACTIVITY`,
-`KV_UNLOCK_SWIPE`, `KV_CAMERA_DISPLAY`.
-
-`/state` contract: `online` (bool), `captured_fps`, `device_state`
+`/state` keys: `online`, `captured_fps`, `device_state`
 (`device`/`unauthorized`/`none`), `frame_age`, `snapshot_age`, `pipeline_pid`,
 `uptime`, `updated`.
 
-## Cam page embed modes
+## 7. Verification
 
-The cam page has two layouts and the embedder chooses one explicitly:
+```sh
+systemctl is-active klanker-klipper-vision klanker-klipper-vision-watchdog.timer
+curl -s http://127.0.0.1:8080/state | python3 -m json.tool
+curl -sI http://127.0.0.1:8080/snapshot          # Content-Type: image/jpeg
+curl -s http://127.0.0.1:1984/api/streams | python3 -m json.tool
+```
+
+Pass conditions: `online` is `true`, `captured_fps` is within one frame of
+`KV_CAMERA_FPS`, `frame_age` is under 5 s, and go2rtc lists one producer on
+stream `printer`.
+
+## 8. Operation
+
+```sh
+sudo ./deploy.sh                              # after git pull: relink and restart
+journalctl -u klanker-klipper-vision -f       # pipeline log
+journalctl -u klanker-klipper-vision-watchdog # staleness checks
+systemctl restart klanker-klipper-vision      # manual restart
+```
+
+The services execute the repo through symlinks, so a `git pull` plus
+`deploy.sh` is the whole update. Keep the working tree owned by the deploy
+user; root executes these files.
+
+Two watchdogs run without operator input:
+
+| Unit | Interval | Action |
+|---|---|---|
+| `klanker-klipper-vision-watchdog.timer` | 2 min | restarts the pipeline after 3 consecutive stale states |
+| `go2rtc-watchdog.timer` | 30 s | restarts go2rtc when consumers are attached and `bytes_recv` stops advancing |
+
+## 9. Client configuration
+
+The cam page is `web/cam/index.html`. It has two layouts, selected by an
+explicit parameter:
 
 | URL | Use |
 |---|---|
-| `/cam/?ui=full` | Klanker **Cam** tab and direct browser opens (HUD + console) |
-| `/cam/?ui=mini` | Mainsail dashboard webcam widget (video only) |
+| `/cam/?ui=full&v=5` | standalone page with HUD and console |
+| `/cam/?ui=mini&v=5` | Mainsail dashboard widget, video only |
 
-Do **not** infer this from `innerWidth`/`innerHeight`: a phone showing the full
-page is small, and a dashboard widget on a desktop can be wide. If no `ui`
-parameter is present, a framed page falls back to `mini` (legacy dashboard
-embeds) and an unframed page defaults to `full`.
-
-Mainsail's webcam `stream_url` should therefore be:
+Mainsail, in `printer.cfg`-adjacent `moonraker.conf`:
 
 ```ini
 [webcam printer]
@@ -80,72 +162,36 @@ service: iframe
 stream_url: /cam/?ui=mini&v=5
 ```
 
-The shell's Cam tab uses `/cam/?ui=full&v=5`.
+The page must be served from the same origin as Mainsail. Do not derive the
+layout from the viewport size: a phone showing the full page is small, and a
+desktop widget can be wide.
 
-## Layout and install
+## 10. Troubleshooting
 
-This repo is the running code. The services execute it through symlinks, not
-through copies:
+| Symptom | Check | Action |
+|---|---|---|
+| `/state` missing | `systemctl status klanker-klipper-vision` | read the unit log; a failed `adb` start is the usual cause |
+| `device_state: none` | `adb devices` | replug the phone; confirm USB passthrough to the host |
+| `device_state: unauthorized` | phone screen | accept the USB debugging prompt, then restart the unit |
+| `online` false, frames stale | `journalctl -u klanker-klipper-vision` | scrcpy loses the camera if Samsung Camera opens; close it |
+| Frame jumps or refocuses mid-print | camera id | pin a physical sensor: `KV_CAMERA_ID=3` (ultrawide, fixed focus) |
+| Stream runs a minute behind, then freezes | go2rtc `bytes_recv` | producer stall; the go2rtc watchdog should restart it, otherwise `systemctl restart go2rtc` |
+| Cam page 404 | web server root | the page is served from the host web root, not from the container |
 
-```
-/usr/local/bin/klanker-klipper-vision-pipeline  -> <repo>/src/klanker-klipper-vision-pipeline
-/usr/local/bin/klanker-klipper-vision-watchdog  -> <repo>/src/klanker-klipper-vision-watchdog
-/usr/local/sbin/go2rtc-watchdog.sh      -> <repo>/src/go2rtc-watchdog.sh
-```
+## 11. Files
 
-The units and nginx site are **templates** (`@KV_USER@`, `@KV_HOME@`,
-`@KV_DIR@`, `@GO2RTC@`); `install.sh` renders them from the invoking user, so the
-repo itself contains no personal paths. Set `KV_USER`, `KV_HOME`, `KV_DIR` or
-`GO2RTC` to override.
+| Path | Role |
+|---|---|
+| `src/klanker-klipper-vision-pipeline` | supervisor: device handling, source, ffmpeg tee, state, HLS/JPEG cadence |
+| `src/klanker-klipper-vision-watchdog` | oneshot staleness check |
+| `src/go2rtc-watchdog.sh` | oneshot producer-stall check |
+| `systemd/*.in` | unit templates, rendered by `install.sh` |
+| `nginx/klanker-klipper-vision` | port 8080 static API |
+| `go2rtc/go2rtc.yaml` | reference stream definition |
+| `web/cam/index.html` | cam page |
+| `install.sh` | install and migrate |
+| `deploy.sh` | relink and restart |
 
-One-time setup as root:
+## 12. License
 
-```sh
-sudo ./install.sh
-```
-
-It creates those symlinks, installs the units, enables the timers, installs the
-nginx site and reloads nginx. It does **not** touch Klipper, Moonraker or the
-printer config.
-
-`install.sh` is also the migration path. It deletes every artefact of the
-project's old `klanker-vision` name — units, drop-in dir, `/usr/local` symlinks,
-stale `.pyc`, nginx site — and moves the runtime dir instead of leaving a second
-copy, so a re-run always converges on exactly one installed pipeline.
-
-Day to day, after `git pull`:
-
-```sh
-sudo ./deploy.sh          # relink + restart klanker-klipper-vision
-```
-
-Because root executes files from this repo, keep the working tree clean and
-owned by the deploy user. Runtime state stays in
-`~/klanker-klipper-vision` (`state.json`, `snapshot.jpg`, `hls/`,
-`live.mkv`) and is git-ignored.
-
-## Known issues / design notes
-
-- **Logical camera lens switching.** On the Fold 7, Camera2 id `0` is a logical
-  device backed by three physical sensors (main 6.25 mm, ultrawide 2.2 mm, tele
-  7 mm). Samsung's SAT/adaptive-lens logic can hop between them — and AF hunts —
-  producing sudden reframes. The HAL logs
-  `GetActiveCameraMaskBasedOnSAT() Failed to get adaptiveLensMode VendorTag`.
-  Pin a physical sensor instead: `KV_CAMERA_ID=3` is the ultrawide, fixed focus,
-  no handoff (wider FOV, more distortion).
-- **go2rtc producer stalls.** The `exec:ffmpeg … -f rtsp {output}` source can die
-  while still holding UDP :5011, leaving players on a stale buffer (symptom: a
-  stream that is a minute behind, then freezes). `go2rtc-watchdog.sh` detects a
-  non-advancing `bytes_recv` with consumers attached and restarts go2rtc.
-- **No transcode.** Both UDP and HLS are `-c:v copy`; the phone's hardware
-  encoder does the work. There is no GPU in the container, and none is needed
-  for this path.
-- **HLS vs MSE latency.** HLS is inherently ~2 s behind the live edge; the cam
-  page uses go2rtc MSE, whose extra buffering lives in the browser. Reload the
-  page if it drifts; the server-side path is live at 30 fps.
-- The pipeline is a supervisor: if scrcpy exits, it restarts both source and
-  ffmpeg together because the Matroska FIFO cannot survive half a pipeline.
-
-## License
-
-MIT - see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
