@@ -134,12 +134,17 @@
 (() => {
   const SRC = 'printer';
   const host = location.hostname;
-  const embedded = window.self !== window.top ||
-    new URLSearchParams(location.search).has('embed');
-  if (embedded) document.body.classList.add('embed');
-  // MSE inside an iframe: the parent frame usually lacks allow="autoplay",
-  // which blocks WebRTC playback but not MSE.
-  let mode = localStorage.getItem('cam-mode') || (embedded ? 'mse' : 'webrtc');
+  const params = new URLSearchParams(location.search);
+  const framed = window.self !== window.top;
+  // Small frames (Mainsail's dashboard webcam widget) get video only; the
+  // full-page Cam tab keeps the panel. Override with ?ui=mini / ?ui=full.
+  const wantMini = params.get('ui') === 'mini';
+  const wantFull = params.get('ui') === 'full';
+  const isCompact = () => wantMini || (!wantFull && (innerHeight < 260 || innerWidth < 420));
+  // MSE plays inside iframes; WebRTC needs allow="autoplay" which the parent
+  // frame usually does not grant.
+  let mode = params.get('mode') || localStorage.getItem('cam-mode') ||
+    (framed ? 'mse' : 'webrtc');
   const playerUrl = () => `http://${host}:1984/stream.html?src=${SRC}&mode=${mode}`;
   const stateUrl = '/cam-state';
   const printerUrl = '/printer/objects/query?print_stats&virtual_sdcard&toolhead' +
@@ -158,6 +163,12 @@
   const title = document.getElementById('title');
   const sub = document.getElementById('sub');
   const retry = document.getElementById('retry');
+  const applyLayout = () => {
+    document.body.classList.toggle('embed', isCompact());
+  };
+  applyLayout();
+  addEventListener('resize', applyLayout);
+
   const modeBtn = document.getElementById('mode');
   const dot = document.getElementById('dot');
   const statusEl = document.getElementById('status');
