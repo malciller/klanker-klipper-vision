@@ -5,16 +5,16 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Printer cam</title>
 <style>
-  /* Health wrapper + instrument overlay for the go2rtc player.
-     - /cam-state (klanker-vision) drives the offline scrim and recovery.
-     - /printer and /server (same-origin Moonraker proxies) drive the HUD.
-     No server-side burn-in: the video path stays a bitstream copy. */
+  /* One panel: status rail / video / console+vitals.
+     Nothing is drawn over the picture except the offline scrim.
+     - /cam-state (klanker-vision) drives the scrim and recovery.
+     - /printer and /server (same-origin Moonraker proxies) drive the readouts. */
   :root {
     color-scheme: dark;
     --ink: #ccd4df;
     --dim: #78828f;
-    --line: rgba(255, 255, 255, .10);
-    --panel: rgba(9, 11, 15, .74);
+    --line: rgba(255, 255, 255, .09);
+    --panel: #0d1015;
     --accent: #4d9fff;
     --ok: #55c07b;
     --warn: #d9a545;
@@ -24,12 +24,48 @@
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; overflow: hidden; background: #0b0d11;
     color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
-  #stage { position: relative; width: 100%; height: 100%; }
+
+  #stage { height: 100%; display: grid; grid-template-rows: 34px minmax(0, 1fr) auto; }
+
+  /* ---- status rail ---- */
+  #hud { display: flex; align-items: center; justify-content: space-between;
+    gap: 20px; padding: 0 12px; background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    font: 11px/1 var(--mono); font-variant-numeric: tabular-nums; }
+  #state { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  #dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); flex: none; }
+  #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #vitals { display: flex; gap: 20px; }
+  .v { display: flex; align-items: baseline; gap: 5px; }
+  .v i { font-style: normal; font-size: 8.5px; letter-spacing: .14em;
+    color: var(--dim); text-transform: uppercase; }
+  .v b { font-weight: 600; color: #eef2f7; }
+  .v s { text-decoration: none; color: var(--dim); font-size: 10px; }
+
+  /* ---- video ---- */
+  #video { position: relative; min-height: 0; background: #000; }
   #feed { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
 
-  /* offline */
+  /* ---- footer: console + progress ---- */
+  #foot { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end; gap: 18px; padding: 9px 12px 10px;
+    background: var(--panel); border-top: 1px solid var(--line); }
+  #prog { position: absolute; top: -1px; left: 0; right: 0; height: 2px;
+    background: rgba(255, 255, 255, .05); }
+  #progfill { height: 100%; width: 0; background: var(--accent);
+    transition: width .5s linear; }
+  #console { min-width: 0; }
+  #clabel { margin-bottom: 4px; font: 600 8.5px/1 var(--mono);
+    letter-spacing: .16em; color: var(--dim); text-transform: uppercase; }
+  #clines { font: 10.5px/1.5 var(--mono); white-space: pre; overflow: hidden;
+    max-height: 79px; }
+  #clines .cmd { color: #b8d9ff; }
+  #clines .resp { color: #6f7a88; }
+  #clines .err { color: var(--err); }
+
+  /* ---- offline ---- */
   #scrim { position: absolute; inset: 0; display: none; place-items: center;
-    background: rgba(7, 9, 12, .82); z-index: 3; }
+    background: rgba(7, 9, 12, .84); z-index: 3; }
   #stage.down #scrim { display: grid; }
   #badge { position: absolute; top: 0; left: 0; z-index: 4; padding: 4px 8px;
     background: var(--err); color: #140b0b; font: 600 9px/1 var(--mono);
@@ -44,71 +80,38 @@
     font: 600 10px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase;
     cursor: pointer; }
   button:hover { background: #1e242d; border-color: #39424f; }
-
-  /* ---- instrument overlay ---- */
-  #overlay { position: absolute; inset: 0; z-index: 4; pointer-events: none; }
-
-  #topbar { position: absolute; top: 0; left: 0; right: 0; height: 34px;
-    display: grid; grid-template-columns: auto 1fr auto; align-items: center;
-    gap: 16px; padding: 0 12px;
-    background: linear-gradient(rgba(8, 10, 14, .82), rgba(8, 10, 14, .30));
-    border-bottom: 1px solid var(--line);
-    font: 11px/1 var(--mono); font-variant-numeric: tabular-nums; }
-  #state { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  #dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim);
-    box-shadow: 0 0 0 1px rgba(0,0,0,.5) inset; flex: none; }
-  #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    letter-spacing: .02em; }
-  #vitals { display: flex; align-items: center; gap: 18px; justify-self: end; }
-  .v { display: flex; align-items: baseline; gap: 5px; }
-  .v i { font-style: normal; font-size: 8.5px; letter-spacing: .14em;
-    color: var(--dim); text-transform: uppercase; }
-  .v b { font-weight: 600; color: #eef2f7; }
-  .v s { text-decoration: none; color: var(--dim); font-size: 10px; }
-  #prog { position: absolute; left: 0; right: 0; top: 34px; height: 2px;
-    background: rgba(255, 255, 255, .07); }
-  #progfill { height: 100%; width: 0; background: var(--accent);
-    transition: width .5s linear; }
-
-  #console { position: absolute; left: 12px; bottom: 66px; width: min(58ch, 44%);
-    max-height: 120px; overflow: hidden; background: var(--panel);
-    border: 1px solid var(--line); border-radius: 2px; }
-  #clabel { padding: 4px 8px 3px; border-bottom: 1px solid var(--line);
-    font: 600 8.5px/1 var(--mono); letter-spacing: .16em; color: var(--dim);
-    text-transform: uppercase; }
-  #clines { padding: 5px 8px 6px; font: 10.5px/1.5 var(--mono); }
-  #clines .cmd { color: #b8d9ff; }
-  #clines .resp { color: #6f7a88; }
-  #clines .err { color: var(--err); }
 </style>
 </head>
 <body>
 <div id="stage" class="down">
-  <iframe id="feed" title="Printer camera" allow="autoplay; fullscreen"></iframe>
-  <div id="badge">Offline</div>
-  <div id="scrim">
-    <div class="box">
-      <div class="title" id="title">Checking camera&hellip;</div>
-      <div class="sub" id="sub">Connecting to the printer camera.</div>
-      <button id="retry" hidden>Reconnect</button>
+  <header id="hud">
+    <div id="state"><span id="dot"></span><span id="status">Waiting for printer&hellip;</span></div>
+    <div id="vitals">
+      <div class="v"><i>Bed</i><b id="vbed">--</b><s id="vbedt">/0</s></div>
+      <div class="v"><i>Nozzle</i><b id="vnoz">--</b><s id="vnozt">/0</s></div>
+      <div class="v"><i>Z</i><b id="vz">--</b></div>
     </div>
-  </div>
-  <div id="overlay">
-    <div id="topbar">
-      <div id="state"><span id="dot"></span><span id="status">Waiting for printer&hellip;</span></div>
-      <div></div>
-      <div id="vitals">
-        <div class="v"><i>Bed</i><b id="vbed">--</b><s id="vbedt">/0</s></div>
-        <div class="v"><i>Nozzle</i><b id="vnoz">--</b><s id="vnozt">/0</s></div>
-        <div class="v"><i>Z</i><b id="vz">--</b></div>
+  </header>
+
+  <main id="video">
+    <iframe id="feed" title="Printer camera" allow="autoplay; fullscreen"></iframe>
+    <div id="badge">Offline</div>
+    <div id="scrim">
+      <div class="box">
+        <div class="title" id="title">Checking camera&hellip;</div>
+        <div class="sub" id="sub">Connecting to the printer camera.</div>
+        <button id="retry" hidden>Reconnect</button>
       </div>
     </div>
+  </main>
+
+  <footer id="foot">
     <div id="prog"><div id="progfill"></div></div>
     <div id="console">
       <div id="clabel">G-code · live</div>
       <div id="clines"></div>
     </div>
-  </div>
+  </footer>
 </div>
 <script>
 (() => {
@@ -138,32 +141,26 @@
   const vz = document.getElementById('vz');
   const clines = document.getElementById('clines');
 
-  let down = true;
-  let checked = false;
+  let down = true, checked = false;
 
   const getState = async () => {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 3500);
+    const t = setTimeout(() => ac.abort(), 3500);
     try {
       const res = await fetch(stateUrl, { signal: ac.signal, cache: 'no-store' });
       if (!res.ok) throw new Error(res.status);
       return await res.json();
-    } finally {
-      clearTimeout(timer);
-    }
+    } finally { clearTimeout(t); }
   };
 
   const alive = async (url) => {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 3500);
+    const t = setTimeout(() => ac.abort(), 3500);
     try {
       await fetch(url, { signal: ac.signal, mode: 'no-cors', cache: 'no-store' });
       return true;
-    } catch {
-      return false;
-    } finally {
-      clearTimeout(timer);
-    }
+    } catch { return false; }
+    finally { clearTimeout(t); }
   };
 
   const loadPlayer = () => { feed.src = `${playerUrl}&t=${Date.now()}`; };
@@ -199,25 +196,19 @@
   };
 
   const fmt = (v, n = 1) => (v == null || Number.isNaN(v)) ? '--' : v.toFixed(n);
-  const tone = (c) => { dot.style.background = c; };
 
   const describe = (st) => {
-    const p = st.print_stats || {};
-    const vs = st.virtual_sdcard || {};
-    const bed = st.heater_bed || {};
-    const ext = st.extruder || {};
+    const p = st.print_stats || {}, vs = st.virtual_sdcard || {};
+    const bed = st.heater_bed || {}, ext = st.extruder || {};
     const msg = (st.display_status || {}).message;
     const state = p.state || 'unknown';
     const pct = Math.max(0, Math.min(100, (vs.progress || 0) * 100));
 
-    if (state === 'printing') {
-      return { text: `${p.filename || ''} · ${pct.toFixed(1)}%`, pct, colour: 'var(--ok)' };
-    }
+    if (state === 'printing') return { text: `${p.filename || ''} · ${pct.toFixed(1)}%`, pct, colour: 'var(--ok)' };
     if (state === 'paused') return { text: 'Paused', pct, colour: 'var(--warn)' };
     if (state === 'error') return { text: `Error${msg ? ' · ' + msg : ''}`, pct, colour: 'var(--err)' };
 
-    const bedOn = (bed.target || 0) > 0;
-    const extOn = (ext.target || 0) > 0;
+    const bedOn = (bed.target || 0) > 0, extOn = (ext.target || 0) > 0;
     if (bedOn || extOn) {
       const busy = (st.idle_timeout || {}).state === 'Printing';
       return { text: busy ? 'Busy · homing / probing' : 'Heating / soak', pct: 0, colour: 'var(--warn)' };
@@ -236,7 +227,7 @@
       const d = describe(st);
       statusEl.textContent = d.text;
       progFill.style.width = `${d.pct}%`;
-      tone(d.colour);
+      dot.style.background = d.colour;
       vbed.textContent = fmt(st.heater_bed?.temperature);
       vbedt.textContent = `/${st.heater_bed?.target ?? 0}`;
       vnoz.textContent = fmt(st.extruder?.temperature);
@@ -246,7 +237,7 @@
     } catch {
       if (Date.now() - lastGood > 12000) {
         statusEl.textContent = 'Printer link lost';
-        tone('var(--err)');
+        dot.style.background = 'var(--err)';
       }
     }
   };
@@ -257,7 +248,7 @@
       const res = await fetch(gcodeUrl, { cache: 'no-store' });
       if (!res.ok) return;
       const store = ((await res.json()).result?.gcode_store) || [];
-      clines.innerHTML = store.slice(-7).map(e => {
+      clines.innerHTML = store.slice(-5).map(e => {
         const m = e.message || '';
         const cls = m.startsWith('//') ? 'resp' : (m.startsWith('!!') || m.startsWith('Error')) ? 'err' : 'cmd';
         return `<div class="${cls}">${esc(m)}</div>`;
