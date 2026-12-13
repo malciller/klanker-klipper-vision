@@ -285,6 +285,10 @@ def start_ffmpeg() -> subprocess.Popen:
         "mpegts",
         "-mpegts_flags",
         "+resend_headers",
+        "-muxdelay",
+        "0",
+        "-muxpreload",
+        "0",
         udp_url,
         # 2) HLS for the health probe / direct clients
         "-map",

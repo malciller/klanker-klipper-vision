@@ -36,6 +36,11 @@
   #dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); flex: none; }
   #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #vitals { display: flex; gap: 20px; align-items: center; }
+  #right { display: flex; align-items: center; gap: 16px; }
+  #mode { padding: 3px 7px; border: 1px solid var(--line); border-radius: 2px;
+    background: transparent; color: var(--dim); font: 600 8.5px/1 var(--mono);
+    letter-spacing: .14em; text-transform: uppercase; cursor: pointer; }
+  #mode:hover { color: var(--ink); border-color: #39424f; }
   .grp { display: flex; gap: 14px; padding-left: 18px;
     border-left: 1px solid var(--line); }
   .v { display: flex; align-items: baseline; gap: 5px; }
@@ -88,6 +93,7 @@
 <div id="stage" class="down">
   <header id="hud">
     <div id="state"><span id="dot"></span><span id="status">Waiting for printer&hellip;</span></div>
+    <div id="right">
     <div id="vitals">
       <div class="v"><i>Bed</i><b id="vbed">--</b><s id="vbedt">/0</s></div>
       <div class="v"><i>Nozzle</i><b id="vnoz">--</b><s id="vnozt">/0</s></div>
@@ -96,6 +102,8 @@
         <div class="v"><i>Y</i><b id="vy">--</b></div>
         <div class="v"><i>Z</i><b id="vz">--</b></div>
       </div>
+    </div>
+    <button id="mode" title="toggle transport">webrtc</button>
     </div>
   </header>
 
@@ -123,7 +131,8 @@
 (() => {
   const SRC = 'printer';
   const host = location.hostname;
-  const playerUrl = `http://${host}:1984/stream.html?src=${SRC}&mode=mse`;
+  let mode = localStorage.getItem('cam-mode') || 'webrtc';
+  const playerUrl = () => `http://${host}:1984/stream.html?src=${SRC}&mode=${mode}`;
   const stateUrl = '/cam-state';
   const printerUrl = '/printer/objects/query?print_stats&virtual_sdcard&toolhead' +
     '&heater_bed&extruder&idle_timeout&display_status';
@@ -171,7 +180,11 @@
     finally { clearTimeout(t); }
   };
 
-  const loadPlayer = () => { feed.src = `${playerUrl}&t=${Date.now()}`; };
+  const modeBtn = document.getElementById('mode');
+  const loadPlayer = () => {
+    modeBtn.textContent = mode;
+    feed.src = `${playerUrl()}&t=${Date.now()}`;
+  };
 
   const render = (ok, reason) => {
     const came_back = checked && down && ok;
@@ -267,6 +280,11 @@
     } catch { /* keep last */ }
   };
 
+  modeBtn.addEventListener('click', () => {
+    mode = mode === 'webrtc' ? 'mse' : 'webrtc';
+    localStorage.setItem('cam-mode', mode);
+    loadPlayer();
+  });
   retry.addEventListener('click', () => { loadPlayer(); check(); });
 
   loadPlayer();
