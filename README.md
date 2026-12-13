@@ -1,4 +1,4 @@
-# klanker-vision
+# klanker-klipper-vision
 
 Camera pipeline and watchdogs for a Klipper/Moonraker 3D printer on a small
 LXC. It turns an Android phone into the
@@ -15,7 +15,7 @@ scrcpy --video-source=camera (H.264 / Matroska FIFO)
   state.json: online, captured_fps, device_state, frame_age, snapshot_age …
 ```
 
-nginx (`nginx/klanker-vision`) listens on **:8080** and serves the same
+nginx (`nginx/klanker-klipper-vision`) listens on **:8080** and serves the same
 directory statically: `/state` → `state.json`, `/snapshot` → `snapshot.jpg`,
 `/hls/` → the HLS playlist. The cam tab embeds
 go2rtc's player (MSE) and health-checks `/cam-state`.
@@ -24,22 +24,22 @@ go2rtc's player (MSE) and health-checks `/cam-state`.
 
 | file | role |
 |---|---|
-| `src/klanker-vision-pipeline` | supervisor: adb/device handling, scrcpy or screenrecord source, ffmpeg tee, state publishing, HLS/JPEG cadence |
-| `src/klanker-vision-watchdog` | oneshot check called by a 2-minute timer; restarts the pipeline after 3 consecutive stale states |
+| `src/klanker-klipper-vision-pipeline` | supervisor: adb/device handling, scrcpy or screenrecord source, ffmpeg tee, state publishing, HLS/JPEG cadence |
+| `src/klanker-klipper-vision-watchdog` | oneshot check called by a 2-minute timer; restarts the pipeline after 3 consecutive stale states |
 | `src/go2rtc-watchdog.sh` | oneshot check called every 30 s; restarts go2rtc when consumers are attached but the producer byte counter stops advancing |
-| `systemd/klanker-vision.service.in` | the pipeline unit (root, `KV_*` environment) |
-| `systemd/klanker-vision-watchdog.{service,timer}` | staleness watchdog |
+| `systemd/klanker-klipper-vision.service.in` | the pipeline unit (root, `KV_*` environment) |
+| `systemd/klanker-klipper-vision-watchdog.{service,timer}` | staleness watchdog |
 | `systemd/go2rtc.service.in` | go2rtc on :1984 (API), :8554 (RTSP), :8555 (WebRTC) |
 | `systemd/go2rtc-watchdog.{service,timer}` | producer-stall watchdog |
 | `go2rtc/go2rtc.yaml` | stream `printer` = `exec:ffmpeg -i udp://127.0.0.1:5011 -c copy -f rtsp {output}` |
 | `web/cam/index.html` | standalone cam page: go2rtc MSE player + state/health wrapper |
-| `nginx/klanker-vision` | :8080 static API for `/state`, `/snapshot`, `/hls/` |
+| `nginx/klanker-klipper-vision` | :8080 static API for `/state`, `/snapshot`, `/hls/` |
 
 ## Environment (pipeline unit)
 
 | var | default | meaning |
 |---|---|---|
-| `KV_DIR` | `~/klanker-vision` | runtime dir: `state.json`, `snapshot.jpg`, `hls/`, `live.mkv` |
+| `KV_DIR` | `~/klanker-klipper-vision` | runtime dir: `state.json`, `snapshot.jpg`, `hls/`, `live.mkv` |
 | `KV_SOURCE` | `scrcpy` | `scrcpy` (camera) or `screenrecord` (display mirror fallback) |
 | `KV_CAMERA_ID` | `0` | Camera2 id; `0` is the **logical** rear camera |
 | `KV_CAMERA_SIZE` / `KV_CAMERA_FPS` | `1920x1080` / `30` | sensor capture |
@@ -58,14 +58,38 @@ Other knobs read by the pipeline: `KV_SERIAL`, `KV_SCRCPY`, `KV_ADB`,
 (`device`/`unauthorized`/`none`), `frame_age`, `snapshot_age`, `pipeline_pid`,
 `uptime`, `updated`.
 
+## Cam page embed modes
+
+The cam page has two layouts and the embedder chooses one explicitly:
+
+| URL | Use |
+|---|---|
+| `/cam/?ui=full` | Klanker **Cam** tab and direct browser opens (HUD + console) |
+| `/cam/?ui=mini` | Mainsail dashboard webcam widget (video only) |
+
+Do **not** infer this from `innerWidth`/`innerHeight`: a phone showing the full
+page is small, and a dashboard widget on a desktop can be wide. If no `ui`
+parameter is present, a framed page falls back to `mini` (legacy dashboard
+embeds) and an unframed page defaults to `full`.
+
+Mainsail's webcam `stream_url` should therefore be:
+
+```ini
+[webcam printer]
+service: iframe
+stream_url: /cam/?ui=mini&v=5
+```
+
+The shell's Cam tab uses `/cam/?ui=full&v=5`.
+
 ## Layout and install
 
 This repo is the running code. The services execute it through symlinks, not
 through copies:
 
 ```
-/usr/local/bin/klanker-vision-pipeline  -> <repo>/src/klanker-vision-pipeline
-/usr/local/bin/klanker-vision-watchdog  -> <repo>/src/klanker-vision-watchdog
+/usr/local/bin/klanker-klipper-vision-pipeline  -> <repo>/src/klanker-klipper-vision-pipeline
+/usr/local/bin/klanker-klipper-vision-watchdog  -> <repo>/src/klanker-klipper-vision-watchdog
 /usr/local/sbin/go2rtc-watchdog.sh      -> <repo>/src/go2rtc-watchdog.sh
 ```
 
@@ -84,15 +108,20 @@ It creates those symlinks, installs the units, enables the timers, installs the
 nginx site and reloads nginx. It does **not** touch Klipper, Moonraker or the
 printer config.
 
+`install.sh` is also the migration path. It deletes every artefact of the
+project's old `klanker-vision` name — units, drop-in dir, `/usr/local` symlinks,
+stale `.pyc`, nginx site — and moves the runtime dir instead of leaving a second
+copy, so a re-run always converges on exactly one installed pipeline.
+
 Day to day, after `git pull`:
 
 ```sh
-sudo ./deploy.sh          # relink + restart klanker-vision
+sudo ./deploy.sh          # relink + restart klanker-klipper-vision
 ```
 
 Because root executes files from this repo, keep the working tree clean and
 owned by the deploy user. Runtime state stays in
-`~/klanker-vision` (`state.json`, `snapshot.jpg`, `hls/`,
+`~/klanker-klipper-vision` (`state.json`, `snapshot.jpg`, `hls/`,
 `live.mkv`) and is git-ignored.
 
 ## Known issues / design notes

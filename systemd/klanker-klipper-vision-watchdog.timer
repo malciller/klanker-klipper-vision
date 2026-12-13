@@ -1,5 +1,5 @@
 [Unit]
-Description=klanker vision watchdog every 2 min
+Description=klanker klipper vision watchdog every 2 min
 
 [Timer]
 OnBootSec=3min

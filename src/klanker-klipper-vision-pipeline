@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-klanker-vision-pipeline
+klanker-klipper-vision-pipeline
 
 Supervisor for the Galaxy Z Fold 7 camera feed.
 
@@ -43,7 +43,7 @@ logging.basicConfig(
     stream=sys.stderr,
 )
 
-KV_DIR = Path(os.environ.get("KV_DIR", str(Path.home() / "klanker-vision")))
+KV_DIR = Path(os.environ.get("KV_DIR", str(Path.home() / "klanker-klipper-vision")))
 HLS_DIR = KV_DIR / "hls"
 STATE_FILE = KV_DIR / "state.json"
 SNAPSHOT_FILE = KV_DIR / "snapshot.jpg"

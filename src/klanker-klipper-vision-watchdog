@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Restart klanker-vision when the Fold 7 feed flatlines.
+"""Restart klanker-klipper-vision when the Fold 7 feed flatlines.
 
 Run from a systemd timer every 2 minutes. Three consecutive failures
 (about 6 minutes) trigger a restart. This only ever touches the vision
@@ -14,8 +14,8 @@ import subprocess
 import time
 from pathlib import Path
 
-STATE = Path(os.environ.get("KV_STATE", str(Path.home() / "klanker-vision" / "state.json")))
-COUNT = Path(os.environ.get("KV_WATCHDOG_COUNT", "/run/klanker-vision-watchdog.count"))
+STATE = Path(os.environ.get("KV_STATE", str(Path.home() / "klanker-klipper-vision" / "state.json")))
+COUNT = Path(os.environ.get("KV_WATCHDOG_COUNT", "/run/klanker-klipper-vision-watchdog.count"))
 THRESHOLD = int(os.environ.get("KV_WATCHDOG_THRESHOLD", "3"))
 ADB = os.environ.get("KV_ADB", "adb")
 ADB_SERVER = os.environ.get("KV_ADB_SERVER", "")
@@ -99,10 +99,10 @@ def main() -> int:
     COUNT.write_text(str(count))
 
     if count >= THRESHOLD:
-        log("restarting klanker-vision")
+        log("restarting klanker-klipper-vision")
         adb_wake()
         subprocess.run(
-            ["systemctl", "restart", "klanker-vision"],
+            ["systemctl", "restart", "klanker-klipper-vision"],
             check=False,
             timeout=60,
         )

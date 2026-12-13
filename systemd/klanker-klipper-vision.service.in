@@ -1,5 +1,5 @@
 [Unit]
-Description=Klanker Vision - Galaxy Z Fold 7 camera pipeline
+Description=Klanker Klipper Vision - Galaxy Z Fold 7 camera pipeline
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -17,7 +17,7 @@ Environment=KV_SIZE=1280x720
 Environment=KV_BITRATE=8000000
 Environment=KV_SEGMENT_SECONDS=170
 Environment=KV_SNAPSHOT_SECONDS=5
-ExecStart=/usr/local/bin/klanker-vision-pipeline
+ExecStart=/usr/local/bin/klanker-klipper-vision-pipeline
 ExecStopPost=-/usr/bin/adb kill-server
 Restart=always
 RestartSec=5

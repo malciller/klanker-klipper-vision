@@ -7,8 +7,8 @@ set -eu
 
 REPO=$(cd "$(dirname "$0")" && pwd)
 for pair in \
-    "$REPO/src/klanker-vision-pipeline:/usr/local/bin/klanker-vision-pipeline" \
-    "$REPO/src/klanker-vision-watchdog:/usr/local/bin/klanker-vision-watchdog" \
+    "$REPO/src/klanker-klipper-vision-pipeline:/usr/local/bin/klanker-klipper-vision-pipeline" \
+    "$REPO/src/klanker-klipper-vision-watchdog:/usr/local/bin/klanker-klipper-vision-watchdog" \
     "$REPO/src/go2rtc-watchdog.sh:/usr/local/sbin/go2rtc-watchdog.sh"
 do
     src=${pair%:*}; dst=${pair#*:}
@@ -18,6 +18,6 @@ do
 done
 
 systemctl daemon-reload
-systemctl restart klanker-vision.service
-echo "relinked from $REPO and restarted klanker-vision"
-systemctl --no-pager --lines=0 status klanker-vision.service | head -3
+systemctl restart klanker-klipper-vision.service
+echo "relinked from $REPO and restarted klanker-klipper-vision"
+systemctl --no-pager --lines=0 status klanker-klipper-vision.service | head -3
