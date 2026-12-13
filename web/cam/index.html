@@ -26,6 +26,9 @@
     color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
 
   #stage { height: 100%; display: grid; grid-template-rows: 34px minmax(0, 1fr) auto; }
+  /* embedded in Mainsail's webcam widget: video only */
+  body.embed #stage { grid-template-rows: 1fr; }
+  body.embed #hud, body.embed #foot { display: none; }
 
   /* ---- status rail ---- */
   #hud { display: flex; align-items: center; justify-content: space-between;
@@ -131,7 +134,12 @@
 (() => {
   const SRC = 'printer';
   const host = location.hostname;
-  let mode = localStorage.getItem('cam-mode') || 'webrtc';
+  const embedded = window.self !== window.top ||
+    new URLSearchParams(location.search).has('embed');
+  if (embedded) document.body.classList.add('embed');
+  // MSE inside an iframe: the parent frame usually lacks allow="autoplay",
+  // which blocks WebRTC playback but not MSE.
+  let mode = localStorage.getItem('cam-mode') || (embedded ? 'mse' : 'webrtc');
   const playerUrl = () => `http://${host}:1984/stream.html?src=${SRC}&mode=${mode}`;
   const stateUrl = '/cam-state';
   const printerUrl = '/printer/objects/query?print_stats&virtual_sdcard&toolhead' +
