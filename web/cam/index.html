@@ -140,7 +140,7 @@
   // full-page Cam tab keeps the panel. Override with ?ui=mini / ?ui=full.
   const wantMini = params.get('ui') === 'mini';
   const wantFull = params.get('ui') === 'full';
-  const isCompact = () => wantMini || (!wantFull && (innerHeight < 260 || innerWidth < 420));
+  const isCompact = () => wantMini || (!wantFull && (innerHeight < 430 || innerWidth < 520));
   // MSE plays inside iframes; WebRTC needs allow="autoplay" which the parent
   // frame usually does not grant.
   let mode = params.get('mode') || localStorage.getItem('cam-mode') ||
