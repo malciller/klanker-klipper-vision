@@ -138,14 +138,19 @@
     '&heater_bed&extruder&idle_timeout&display_status';
   const gcodeUrl = '/server/gcode_store?count=24';
   const go2rtcUrl = `http://${host}:1984/api/streams?src=${SRC}`;
+  const OBJECTS = {
+    toolhead: null, heater_bed: null, extruder: null, print_stats: null,
+    virtual_sdcard: null, idle_timeout: null, display_status: null,
+  };
   const HEALTH_MS = 4000;
-  const DATA_MS = 2000;
+  const FALLBACK_MS = 5000;
 
   const stage = document.getElementById('stage');
   const feed = document.getElementById('feed');
   const title = document.getElementById('title');
   const sub = document.getElementById('sub');
   const retry = document.getElementById('retry');
+  const modeBtn = document.getElementById('mode');
   const dot = document.getElementById('dot');
   const statusEl = document.getElementById('status');
   const progFill = document.getElementById('progfill');
@@ -158,6 +163,7 @@
   const vz = document.getElementById('vz');
   const clines = document.getElementById('clines');
 
+  // ---------- camera health ----------
   let down = true, checked = false;
 
   const getState = async () => {
@@ -180,7 +186,6 @@
     finally { clearTimeout(t); }
   };
 
-  const modeBtn = document.getElementById('mode');
   const loadPlayer = () => {
     modeBtn.textContent = mode;
     feed.src = `${playerUrl()}&t=${Date.now()}`;
@@ -216,12 +221,25 @@
     render(true);
   };
 
+  // ---------- printer state (subscribed) ----------
+  let st = {};
+  const merge = (upd) => {
+    for (const k in upd) {
+      const v = upd[k];
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        st[k] = Object.assign({}, st[k], v);
+      } else {
+        st[k] = v;
+      }
+    }
+  };
+
   const fmt = (v, n = 1) => (v == null || Number.isNaN(v)) ? '--' : v.toFixed(n);
 
-  const describe = (st) => {
-    const p = st.print_stats || {}, vs = st.virtual_sdcard || {};
-    const bed = st.heater_bed || {}, ext = st.extruder || {};
-    const msg = (st.display_status || {}).message;
+  const describe = (s) => {
+    const p = s.print_stats || {}, vs = s.virtual_sdcard || {};
+    const bed = s.heater_bed || {}, ext = s.extruder || {};
+    const msg = (s.display_status || {}).message;
     const state = p.state || 'unknown';
     const pct = Math.max(0, Math.min(100, (vs.progress || 0) * 100));
 
@@ -231,7 +249,7 @@
 
     const bedOn = (bed.target || 0) > 0, extOn = (ext.target || 0) > 0;
     if (bedOn || extOn) {
-      const busy = (st.idle_timeout || {}).state === 'Printing';
+      const busy = (s.idle_timeout || {}).state === 'Printing';
       return { text: busy ? 'Busy · homing / probing' : 'Heating / soak', pct: 0, colour: 'var(--warn)' };
     }
     if (state === 'complete') return { text: `Complete · ${p.filename || ''}`, pct: 100, colour: 'var(--dim)' };
@@ -239,45 +257,85 @@
     return { text: msg || 'Idle', pct: 0, colour: 'var(--dim)' };
   };
 
-  let lastGood = 0;
-  const pollPrinter = async () => {
-    try {
-      const res = await fetch(printerUrl, { cache: 'no-store' });
-      if (!res.ok) throw new Error(res.status);
-      const st = (await res.json()).result.status;
-      const d = describe(st);
-      statusEl.textContent = d.text;
-      progFill.style.width = `${d.pct}%`;
-      dot.style.background = d.colour;
-      vbed.textContent = fmt(st.heater_bed?.temperature);
-      vbedt.textContent = `/${st.heater_bed?.target ?? 0}`;
-      vnoz.textContent = fmt(st.extruder?.temperature);
-      vnozt.textContent = `/${st.extruder?.target ?? 0}`;
-      const pos = st.toolhead?.position || [];
-      vx.textContent = fmt(pos[0], 1);
-      vy.textContent = fmt(pos[1], 1);
-      vz.textContent = fmt(pos[2], 2);
-      lastGood = Date.now();
-    } catch {
-      if (Date.now() - lastGood > 12000) {
-        statusEl.textContent = 'Printer link lost';
-        dot.style.background = 'var(--err)';
-      }
-    }
+  const paint = () => {
+    const d = describe(st);
+    statusEl.textContent = d.text;
+    progFill.style.width = `${d.pct}%`;
+    dot.style.background = d.colour;
+    vbed.textContent = fmt(st.heater_bed?.temperature);
+    vbedt.textContent = `/${st.heater_bed?.target ?? 0}`;
+    vnoz.textContent = fmt(st.extruder?.temperature);
+    vnozt.textContent = `/${st.extruder?.target ?? 0}`;
+    const pos = st.toolhead?.position || [];
+    vx.textContent = fmt(pos[0], 1);
+    vy.textContent = fmt(pos[1], 1);
+    vz.textContent = fmt(pos[2], 2);
   };
 
+  let ws = null, wsBackoff = 0, lastMsg = 0;
+
+  const connectWS = () => {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    try { ws = new WebSocket(`${proto}://${location.host}/websocket`); }
+    catch { return setTimeout(connectWS, 2000); }
+    ws.onopen = () => {
+      wsBackoff = 0;
+      ws.send(JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'printer.objects.subscribe',
+        params: { objects: OBJECTS },
+      }));
+    };
+    ws.onmessage = (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch { return; }
+      if (m.method === 'notify_status_update' && m.params && m.params[0]) {
+        merge(m.params[0]); lastMsg = Date.now(); paint();
+      } else if (m.method === 'notify_gcode_response' && m.params) {
+        pushGcode(m.params);
+      } else if (m.result && m.result.status) {
+        merge(m.result.status); lastMsg = Date.now(); paint();
+      }
+    };
+    ws.onclose = () => {
+      ws = null;
+      wsBackoff = Math.min(6, wsBackoff + 1);
+      setTimeout(connectWS, 500 * wsBackoff);
+    };
+    ws.onerror = () => { try { ws.close(); } catch { /* noop */ } };
+  };
+
+  const fallback = async () => {
+    if (ws && Date.now() - lastMsg < 4000) return;
+    try {
+      const res = await fetch(printerUrl, { cache: 'no-store' });
+      if (!res.ok) return;
+      merge((await res.json()).result.status);
+      paint();
+    } catch { /* keep last */ }
+  };
+
+  // ---------- g-code console (streamed) ----------
+  let lines = [];
   const esc = (s) => s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-  const pollGcode = async () => {
+  const renderGcode = () => {
+    clines.innerHTML = lines.slice(-5).map(m => {
+      const cls = m.startsWith('//') ? 'resp' : (m.startsWith('!!') || m.startsWith('Error')) ? 'err' : 'cmd';
+      return `<div class="${cls}">${esc(m)}</div>`;
+    }).join('');
+  };
+  const pushGcode = (arr) => {
+    for (const raw of arr) lines.push(String(raw));
+    if (lines.length > 40) lines = lines.slice(-40);
+    renderGcode();
+  };
+
+  const seedGcode = async () => {
     try {
       const res = await fetch(gcodeUrl, { cache: 'no-store' });
       if (!res.ok) return;
       const store = ((await res.json()).result?.gcode_store) || [];
-      clines.innerHTML = store.slice(-5).map(e => {
-        const m = e.message || '';
-        const cls = m.startsWith('//') ? 'resp' : (m.startsWith('!!') || m.startsWith('Error')) ? 'err' : 'cmd';
-        return `<div class="${cls}">${esc(m)}</div>`;
-      }).join('');
-    } catch { /* keep last */ }
+      lines = store.slice(-8).map(e => e.message || '');
+      renderGcode();
+    } catch { /* noop */ }
   };
 
   modeBtn.addEventListener('click', () => {
@@ -289,13 +347,13 @@
 
   loadPlayer();
   check();
-  pollPrinter();
-  pollGcode();
+  seedGcode();
+  connectWS();
+  fallback();
   setInterval(check, HEALTH_MS);
-  setInterval(pollPrinter, DATA_MS);
-  setInterval(pollGcode, DATA_MS);
+  setInterval(fallback, FALLBACK_MS);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) { check(); pollPrinter(); pollGcode(); }
+    if (!document.hidden) { check(); fallback(); }
   });
 })();
 </script>
