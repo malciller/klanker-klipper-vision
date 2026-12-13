@@ -5,54 +5,81 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Printer cam</title>
 <style>
-  /* Standalone health wrapper for the go2rtc player.
-     Mainsail's service:iframe has no failure detection, so this page polls
-     the klanker-vision state (same-origin /cam-state proxy) and shows an
-     offline overlay when the feed goes stale.
-     It also overlays live printer status and a G-code console, polled from
-     Moonraker through the same-origin /printer and /server proxies. */
-  :root { color-scheme: dark; }
+  /* Health wrapper + instrument overlay for the go2rtc player.
+     - /cam-state (klanker-vision) drives the offline scrim and recovery.
+     - /printer and /server (same-origin Moonraker proxies) drive the HUD.
+     No server-side burn-in: the video path stays a bitstream copy. */
+  :root {
+    color-scheme: dark;
+    --ink: #ccd4df;
+    --dim: #78828f;
+    --line: rgba(255, 255, 255, .10);
+    --panel: rgba(9, 11, 15, .74);
+    --accent: #4d9fff;
+    --ok: #55c07b;
+    --warn: #d9a545;
+    --err: #e06060;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; overflow: hidden; background: #10141c;
-    color: #e6e8ee; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  html, body { height: 100%; margin: 0; overflow: hidden; background: #0b0d11;
+    color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
   #stage { position: relative; width: 100%; height: 100%; }
   #feed { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
-  #scrim { position: absolute; inset: 0; display: none; place-items: center;
-    background: rgba(8, 10, 15, .78); z-index: 2; }
-  #stage.down #scrim { display: grid; }
-  #badge { position: absolute; top: 8px; left: 8px; z-index: 3; padding: 3px 7px;
-    border-radius: 3px; background: #a33232; font-size: 10px; font-weight: 600;
-    letter-spacing: .7px; text-transform: uppercase; display: none; }
-  #stage.down #badge { display: block; }
-  .box { text-align: center; padding: 16px 22px; max-width: 36ch; }
-  .title { font-size: 15px; font-weight: 600; }
-  .sub { margin-top: 6px; font-size: 12.5px; line-height: 1.5; opacity: .6; }
-  button { margin-top: 14px; padding: 7px 14px; border: 1px solid #39404f;
-    border-radius: 6px; background: #1c2130; color: inherit; font: inherit;
-    font-size: 12.5px; cursor: pointer; }
-  button:hover { background: #242a3a; }
 
-  /* ---- live status overlays ---- */
-  #overlays { position: absolute; inset: 0; z-index: 4; pointer-events: none;
-    display: flex; flex-direction: column; justify-content: flex-end;
-    padding-bottom: 64px; }   /* clear go2rtc's play bar */
-  #console { margin: 0 10px 8px; max-width: 62ch; max-height: 132px;
-    overflow: hidden; padding: 7px 9px; border-radius: 6px;
-    background: rgba(8, 10, 15, .62); border: 1px solid rgba(255,255,255,.06);
-    font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    backdrop-filter: blur(2px); }
-  #console .cmd { color: #8ee6ff; }
-  #console .resp { color: #7d8797; }
-  #console .err { color: #ff8f8f; }
-  #hud { padding: 7px 10px 9px; background: linear-gradient(rgba(8,10,15,0),
-    rgba(8,10,15,.88) 18%); }
-  #status { font-size: 14px; font-weight: 600; letter-spacing: .2px;
-    text-shadow: 0 1px 2px #000; }
-  #vitals { margin-top: 2px; font: 11.5px ui-monospace, SFMono-Regular, Menlo,
-    Consolas, monospace; color: #b9c2d0; text-shadow: 0 1px 2px #000; }
-  #bar { margin-top: 6px; height: 3px; border-radius: 2px;
-    background: rgba(255,255,255,.14); overflow: hidden; }
-  #barfill { height: 100%; width: 0; background: #4aa3ff; transition: width .4s linear; }
+  /* offline */
+  #scrim { position: absolute; inset: 0; display: none; place-items: center;
+    background: rgba(7, 9, 12, .82); z-index: 3; }
+  #stage.down #scrim { display: grid; }
+  #badge { position: absolute; top: 0; left: 0; z-index: 4; padding: 4px 8px;
+    background: var(--err); color: #140b0b; font: 600 9px/1 var(--mono);
+    letter-spacing: .14em; text-transform: uppercase; display: none; }
+  #stage.down #badge { display: block; }
+  .box { text-align: center; padding: 18px 24px; max-width: 38ch; }
+  .title { font: 600 13px/1.4 var(--mono); letter-spacing: .08em;
+    text-transform: uppercase; color: #e6ebf2; }
+  .sub { margin-top: 8px; font-size: 12px; line-height: 1.6; color: var(--dim); }
+  button { margin-top: 16px; padding: 6px 14px; border: 1px solid var(--line);
+    border-radius: 2px; background: #161a21; color: var(--ink);
+    font: 600 10px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase;
+    cursor: pointer; }
+  button:hover { background: #1e242d; border-color: #39424f; }
+
+  /* ---- instrument overlay ---- */
+  #overlay { position: absolute; inset: 0; z-index: 4; pointer-events: none; }
+
+  #topbar { position: absolute; top: 0; left: 0; right: 0; height: 34px;
+    display: grid; grid-template-columns: auto 1fr auto; align-items: center;
+    gap: 16px; padding: 0 12px;
+    background: linear-gradient(rgba(8, 10, 14, .82), rgba(8, 10, 14, .30));
+    border-bottom: 1px solid var(--line);
+    font: 11px/1 var(--mono); font-variant-numeric: tabular-nums; }
+  #state { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  #dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim);
+    box-shadow: 0 0 0 1px rgba(0,0,0,.5) inset; flex: none; }
+  #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    letter-spacing: .02em; }
+  #vitals { display: flex; align-items: center; gap: 18px; justify-self: end; }
+  .v { display: flex; align-items: baseline; gap: 5px; }
+  .v i { font-style: normal; font-size: 8.5px; letter-spacing: .14em;
+    color: var(--dim); text-transform: uppercase; }
+  .v b { font-weight: 600; color: #eef2f7; }
+  .v s { text-decoration: none; color: var(--dim); font-size: 10px; }
+  #prog { position: absolute; left: 0; right: 0; top: 34px; height: 2px;
+    background: rgba(255, 255, 255, .07); }
+  #progfill { height: 100%; width: 0; background: var(--accent);
+    transition: width .5s linear; }
+
+  #console { position: absolute; left: 12px; bottom: 66px; width: min(58ch, 44%);
+    max-height: 120px; overflow: hidden; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 2px; }
+  #clabel { padding: 4px 8px 3px; border-bottom: 1px solid var(--line);
+    font: 600 8.5px/1 var(--mono); letter-spacing: .16em; color: var(--dim);
+    text-transform: uppercase; }
+  #clines { padding: 5px 8px 6px; font: 10.5px/1.5 var(--mono); }
+  #clines .cmd { color: #b8d9ff; }
+  #clines .resp { color: #6f7a88; }
+  #clines .err { color: var(--err); }
 </style>
 </head>
 <body>
@@ -66,12 +93,20 @@
       <button id="retry" hidden>Reconnect</button>
     </div>
   </div>
-  <div id="overlays">
-    <div id="console"></div>
-    <div id="hud">
-      <div id="status">Waiting for printer&hellip;</div>
-      <div id="vitals"></div>
-      <div id="bar"><div id="barfill"></div></div>
+  <div id="overlay">
+    <div id="topbar">
+      <div id="state"><span id="dot"></span><span id="status">Waiting for printer&hellip;</span></div>
+      <div></div>
+      <div id="vitals">
+        <div class="v"><i>Bed</i><b id="vbed">--</b><s id="vbedt">/0</s></div>
+        <div class="v"><i>Nozzle</i><b id="vnoz">--</b><s id="vnozt">/0</s></div>
+        <div class="v"><i>Z</i><b id="vz">--</b></div>
+      </div>
+    </div>
+    <div id="prog"><div id="progfill"></div></div>
+    <div id="console">
+      <div id="clabel">G-code · live</div>
+      <div id="clines"></div>
     </div>
   </div>
 </div>
@@ -79,30 +114,32 @@
 (() => {
   const SRC = 'printer';
   const host = location.hostname;
-  // MSE keeps playback on the same HTTP path (no UDP/WebRTC candidate needed),
-  // so it works over a LAN or VPN without a WebRTC candidate.
   const playerUrl = `http://${host}:1984/stream.html?src=${SRC}&mode=mse`;
   const stateUrl = '/cam-state';
   const printerUrl = '/printer/objects/query?print_stats&virtual_sdcard&toolhead' +
     '&heater_bed&extruder&idle_timeout&display_status';
   const gcodeUrl = '/server/gcode_store?count=24';
   const go2rtcUrl = `http://${host}:1984/api/streams?src=${SRC}`;
-  const POLL_MS = 4000;
-  const OVERLAY_MS = 2000;
+  const HEALTH_MS = 4000;
+  const DATA_MS = 2000;
 
   const stage = document.getElementById('stage');
   const feed = document.getElementById('feed');
   const title = document.getElementById('title');
   const sub = document.getElementById('sub');
   const retry = document.getElementById('retry');
+  const dot = document.getElementById('dot');
   const statusEl = document.getElementById('status');
-  const vitalsEl = document.getElementById('vitals');
-  const barFill = document.getElementById('barfill');
-  const consoleEl = document.getElementById('console');
+  const progFill = document.getElementById('progfill');
+  const vbed = document.getElementById('vbed');
+  const vbedt = document.getElementById('vbedt');
+  const vnoz = document.getElementById('vnoz');
+  const vnozt = document.getElementById('vnozt');
+  const vz = document.getElementById('vz');
+  const clines = document.getElementById('clines');
 
   let down = true;
   let checked = false;
-  let lastReload = 0;
 
   const getState = async () => {
     const ac = new AbortController();
@@ -116,7 +153,6 @@
     }
   };
 
-  // go2rtc sends no CORS headers, so only network reachability is testable.
   const alive = async (url) => {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 3500);
@@ -130,14 +166,9 @@
     }
   };
 
-  const loadPlayer = () => {
-    lastReload = Date.now();
-    feed.src = `${playerUrl}&t=${lastReload}`;
-  };
+  const loadPlayer = () => { feed.src = `${playerUrl}&t=${Date.now()}`; };
 
   const render = (ok, reason) => {
-    // Any recovery gets a brand new player: go2rtc's producer is tied to the
-    // capture session that just went away, so the old one never resumes.
     const came_back = checked && down && ok;
     checked = true;
     down = !ok;
@@ -159,21 +190,16 @@
     const s = st.value;
     if (!s.online || !(s.captured_fps > 0)) {
       const why = s.device_state && s.device_state !== 'device'
-        ? `Phone is ${s.device_state}.`
-        : 'Camera is not sending frames.';
+        ? `Phone is ${s.device_state}.` : 'Camera is not sending frames.';
       return render(false, why);
     }
-    if (s.frame_age != null && s.frame_age > 10) {
-      return render(false, 'Camera is not sending frames.');
-    }
-    if (g2ok.status !== 'fulfilled' || !g2ok.value) {
-      return render(false, 'Stream server unreachable.');
-    }
+    if (s.frame_age != null && s.frame_age > 10) return render(false, 'Camera is not sending frames.');
+    if (g2ok.status !== 'fulfilled' || !g2ok.value) return render(false, 'Stream server unreachable.');
     render(true);
   };
 
-  // ---- printer status ----
   const fmt = (v, n = 1) => (v == null || Number.isNaN(v)) ? '--' : v.toFixed(n);
+  const tone = (c) => { dot.style.background = c; };
 
   const describe = (st) => {
     const p = st.print_stats || {};
@@ -182,30 +208,23 @@
     const ext = st.extruder || {};
     const msg = (st.display_status || {}).message;
     const state = p.state || 'unknown';
-    const pct = ((vs.progress || 0) * 100);
+    const pct = Math.max(0, Math.min(100, (vs.progress || 0) * 100));
 
     if (state === 'printing') {
-      return { text: `Printing ${p.filename || ''} — ${pct.toFixed(1)}%`, pct };
+      return { text: `${p.filename || ''} · ${pct.toFixed(1)}%`, pct, colour: 'var(--ok)' };
     }
-    if (state === 'paused') return { text: 'Paused', pct };
-    if (state === 'error') return { text: `Printer error${msg ? ': ' + msg : ''}`, pct: 0 };
+    if (state === 'paused') return { text: 'Paused', pct, colour: 'var(--warn)' };
+    if (state === 'error') return { text: `Error${msg ? ' · ' + msg : ''}`, pct, colour: 'var(--err)' };
 
     const bedOn = (bed.target || 0) > 0;
     const extOn = (ext.target || 0) > 0;
     if (bedOn || extOn) {
-      const bedAt = !bedOn || Math.abs((bed.temperature || 0) - bed.target) < 1.5;
-      const extAt = !extOn || Math.abs((ext.temperature || 0) - ext.target) < 3;
-      const parts = [];
-      if (bedOn) parts.push(`bed ${fmt(bed.temperature)}/${bed.target}`);
-      if (extOn) parts.push(`nozzle ${fmt(ext.temperature)}/${ext.target}`);
       const busy = (st.idle_timeout || {}).state === 'Printing';
-      const head = busy ? 'Busy — homing / probing'
-        : (bedAt && extAt) ? 'At temperature — soak / idle' : 'Heating';
-      return { text: `${head} — ${parts.join('  ')}`, pct: 0 };
+      return { text: busy ? 'Busy · homing / probing' : 'Heating / soak', pct: 0, colour: 'var(--warn)' };
     }
-    if (state === 'complete') return { text: `Print complete — ${p.filename || ''}`, pct: 100 };
-    if (state === 'cancelled') return { text: `Print cancelled — ${p.filename || ''}`, pct: 0 };
-    return { text: msg || 'Idle', pct: 0 };
+    if (state === 'complete') return { text: `Complete · ${p.filename || ''}`, pct: 100, colour: 'var(--dim)' };
+    if (state === 'cancelled') return { text: `Cancelled · ${p.filename || ''}`, pct: 0, colour: 'var(--dim)' };
+    return { text: msg || 'Idle', pct: 0, colour: 'var(--dim)' };
   };
 
   let lastGood = 0;
@@ -213,54 +232,48 @@
     try {
       const res = await fetch(printerUrl, { cache: 'no-store' });
       if (!res.ok) throw new Error(res.status);
-      const j = await res.json();
-      const st = j.result.status;
+      const st = (await res.json()).result.status;
       const d = describe(st);
       statusEl.textContent = d.text;
-      barFill.style.width = `${Math.max(0, Math.min(100, d.pct))}%`;
-      const z = (st.toolhead && st.toolhead.position) ? st.toolhead.position[2] : null;
-      vitalsEl.textContent =
-        `bed ${fmt(st.heater_bed?.temperature)}/${st.heater_bed?.target ?? 0}  ` +
-        `nozzle ${fmt(st.extruder?.temperature)}/${st.extruder?.target ?? 0}  ` +
-        `z ${fmt(z, 2)}`;
+      progFill.style.width = `${d.pct}%`;
+      tone(d.colour);
+      vbed.textContent = fmt(st.heater_bed?.temperature);
+      vbedt.textContent = `/${st.heater_bed?.target ?? 0}`;
+      vnoz.textContent = fmt(st.extruder?.temperature);
+      vnozt.textContent = `/${st.extruder?.target ?? 0}`;
+      vz.textContent = fmt(st.toolhead?.position?.[2], 2);
       lastGood = Date.now();
     } catch {
       if (Date.now() - lastGood > 12000) {
         statusEl.textContent = 'Printer link lost';
-        vitalsEl.textContent = '';
+        tone('var(--err)');
       }
     }
   };
 
-  // ---- gcode console ----
   const esc = (s) => s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
   const pollGcode = async () => {
     try {
       const res = await fetch(gcodeUrl, { cache: 'no-store' });
       if (!res.ok) return;
-      const j = await res.json();
-      const store = (j.result && j.result.gcode_store) || [];
-      const lines = store.slice(-7).map(e => {
+      const store = ((await res.json()).result?.gcode_store) || [];
+      clines.innerHTML = store.slice(-7).map(e => {
         const m = e.message || '';
-        let cls = 'cmd';
-        if (m.startsWith('//')) cls = 'resp';
-        else if (m.startsWith('!!') || m.startsWith('Error')) cls = 'err';
+        const cls = m.startsWith('//') ? 'resp' : (m.startsWith('!!') || m.startsWith('Error')) ? 'err' : 'cmd';
         return `<div class="${cls}">${esc(m)}</div>`;
-      });
-      consoleEl.innerHTML = lines.join('');
-    } catch { /* leave last console content */ }
+      }).join('');
+    } catch { /* keep last */ }
   };
 
-  retry.addEventListener('click', () => {
-    loadPlayer();
-    check();
-  });
+  retry.addEventListener('click', () => { loadPlayer(); check(); });
 
   loadPlayer();
   check();
-  setInterval(check, POLL_MS);
-  setInterval(pollPrinter, OVERLAY_MS);
-  setInterval(pollGcode, OVERLAY_MS);
+  pollPrinter();
+  pollGcode();
+  setInterval(check, HEALTH_MS);
+  setInterval(pollPrinter, DATA_MS);
+  setInterval(pollGcode, DATA_MS);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) { check(); pollPrinter(); pollGcode(); }
   });
