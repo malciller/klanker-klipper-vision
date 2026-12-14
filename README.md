@@ -177,6 +177,14 @@ The page must be served from the same origin as Mainsail. Do not derive the
 layout from the viewport size: a phone showing the full page is small, and a
 desktop widget can be wide.
 
+The cam page vendors go2rtc's `video-rtc.js` / `video-stream.js` and mounts a
+`<video-stream>` element directly instead of nesting go2rtc's `stream.html`
+iframe. The player is muted for autoplay, and a watchdog rebuilds it when the
+peer fails or video progress stops. The HUD mode button cycles
+`webrtc → webrtc/tcp → mse`; `webrtc/tcp` uses the TCP passive ICE candidate
+when UDP is blocked. Diagnostic beacons are written to nginx's access log as
+`/cam-diag?d=…` while debugging connection issues.
+
 ## 10. Troubleshooting
 
 | Symptom | Check | Action |
