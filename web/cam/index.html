@@ -153,8 +153,8 @@
   // cannot force MSE onto the large page.
   const defaults = ui === 'mini'
     ? { mode: 'mse', key: 'cam-mode-mini' }
-    : { mode: 'webrtc/tcp', key: 'cam-mode-full-v2' };
-  const MODES = ['webrtc/tcp', 'webrtc', 'mse'];
+    : { mode: 'webrtc', key: 'cam-mode-full-v2' };
+  const MODES = ['webrtc', 'mse'];
   const validMode = (m) => MODES.includes(m) ? m : null;
   const requestedMode = validMode(params.get('mode'));
   let mode = requestedMode || validMode(localStorage.getItem(defaults.key)) || defaults.mode;

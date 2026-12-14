@@ -178,9 +178,8 @@ layout from the viewport size: a phone showing the full page is small, and a
 desktop widget can be wide.
 
 The cam page embeds go2rtc's `stream.html` player in an iframe with
-`background=false`. The full page defaults to `webrtc/tcp` (TCP passive ICE
-candidate, which works when UDP is blocked), while the dashboard widget
-defaults to `mse`. The HUD mode button cycles `webrtc/tcp → webrtc → mse`.
+`background=false`. The full page defaults to WebRTC, while the dashboard
+widget defaults to `mse`. The HUD mode button cycles `webrtc → mse`.
 The outer page tears down/recreates the iframe when the source drops, the tab
 is hidden/shown, or the browser comes back online.
 
