@@ -147,11 +147,20 @@
     ? uiParam
     : (framed ? 'mini' : 'full');
   document.documentElement.dataset.ui = ui;
-  // MSE plays inside iframes; WebRTC needs allow="autoplay" which the parent
-  // frame usually does not grant.
-  let mode = params.get('mode') || localStorage.getItem('cam-mode') ||
-    (framed ? 'mse' : 'webrtc');
-  const playerUrl = () => `http://${host}:1984/stream.html?src=${SRC}&mode=${mode}`;
+  // Full page defaults to WebRTC (low latency); the compact dashboard widget
+  // defaults to MSE (safe inside a small iframe). The HUD button or
+  // ?mode=webrtc|mse overrides it, remembered per layout so the mini view
+  // cannot force MSE onto the large page.
+  const defaults = ui === 'mini'
+    ? { mode: 'mse', key: 'cam-mode-mini' }
+    : { mode: 'webrtc', key: 'cam-mode-full' };
+  const requestedMode = params.get('mode');
+  let mode = (requestedMode === 'webrtc' || requestedMode === 'mse')
+    ? requestedMode
+    : (localStorage.getItem(defaults.key) || defaults.mode);
+  if (mode !== 'webrtc' && mode !== 'mse') mode = defaults.mode;
+  const playerUrl = () =>
+    `http://${host}:1984/stream.html?src=${SRC}&mode=${mode}&background=false`;
   const stateUrl = '/cam-state';
   const printerUrl = '/printer/objects/query?print_stats&virtual_sdcard&toolhead' +
     '&heater_bed&extruder&idle_timeout&display_status';
@@ -223,6 +232,9 @@
       sub.textContent = '';
       if (came_back) loadPlayer();
     } else {
+      // Tear down the player instead of leaving a dead WebRTC/WebSocket
+      // session retrying behind the scrim. Recovery creates a fresh one.
+      if (feed.src !== 'about:blank') feed.src = 'about:blank';
       title.textContent = 'Camera disconnected';
       sub.textContent = `${reason} Retrying automatically.`;
       retry.hidden = false;
@@ -362,10 +374,27 @@
 
   modeBtn.addEventListener('click', () => {
     mode = mode === 'webrtc' ? 'mse' : 'webrtc';
-    localStorage.setItem('cam-mode', mode);
+    localStorage.setItem(defaults.key, mode);
     loadPlayer();
   });
   retry.addEventListener('click', () => { loadPlayer(); check(); });
+
+  // A suspended tab or a network blip can leave a half-open WebRTC peer.
+  // Drop it when hidden and always build a fresh player when we come back.
+  const resume = () => {
+    loadPlayer();
+    check();
+    fallback();
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (feed.src !== 'about:blank') feed.src = 'about:blank';
+    } else {
+      resume();
+    }
+  });
+  window.addEventListener('online', resume);
+  window.addEventListener('pageshow', (ev) => { if (ev.persisted) resume(); });
 
   loadPlayer();
   check();
@@ -374,9 +403,6 @@
   fallback();
   setInterval(check, HEALTH_MS);
   setInterval(fallback, FALLBACK_MS);
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) { check(); fallback(); }
-  });
 })();
 </script>
 </body>

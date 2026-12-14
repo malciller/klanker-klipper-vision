@@ -151,8 +151,19 @@ explicit parameter:
 
 | URL | Use |
 |---|---|
-| `/cam/?ui=full&v=5` | standalone page with HUD and console |
-| `/cam/?ui=mini&v=5` | Mainsail dashboard widget, video only |
+| `/cam/?ui=full` | standalone page with HUD and console |
+| `/cam/?ui=mini` | Mainsail dashboard widget, video only |
+
+`v=` is only a cache-buster. Default transport follows the layout: `full`
+uses **WebRTC** (the shell iframe grants `autoplay; fullscreen`), `mini` uses
+**MSE**. The HUD button or `?mode=webrtc|mse` overrides it, and the choice is
+stored separately per layout (`cam-mode-full` / `cam-mode-mini`) so the mini
+widget cannot force MSE onto the full page.
+
+The player is created with `background=false` and is torn down/recreated when
+the source goes down→up, when the tab is hidden→visible, and on `online` /
+`pageshow`; this avoids reusing a half-open WebRTC peer after a camera or
+network disconnect.
 
 Mainsail, in `printer.cfg`-adjacent `moonraker.conf`:
 
