@@ -55,8 +55,6 @@
   /* ---- video ---- */
   #video { position: relative; min-height: 0; background: #000; }
   #feed { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
-  #feed video-stream { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-  #feed video { width: 100%; height: 100%; object-fit: contain; background: #000; }
 
   /* ---- footer: console + progress ---- */
   #foot { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto;
@@ -113,7 +111,7 @@
   </header>
 
   <main id="video">
-    <div id="feed"></div>
+    <iframe id="feed" title="Printer camera" allow="autoplay; fullscreen"></iframe>
     <div id="badge">Offline</div>
     <div id="scrim">
       <div class="box">
@@ -132,8 +130,7 @@
     </div>
   </footer>
 </div>
-<script type="module">
-import '/cam/video-stream.js';
+<script>
 (() => {
   const SRC = 'printer';
   const host = location.hostname;
@@ -156,12 +153,13 @@ import '/cam/video-stream.js';
   // cannot force MSE onto the large page.
   const defaults = ui === 'mini'
     ? { mode: 'mse', key: 'cam-mode-mini' }
-    : { mode: 'webrtc', key: 'cam-mode-full' };
-  const MODES = ['webrtc', 'webrtc/tcp', 'mse'];
+    : { mode: 'webrtc/tcp', key: 'cam-mode-full-v2' };
+  const MODES = ['webrtc/tcp', 'webrtc', 'mse'];
   const validMode = (m) => MODES.includes(m) ? m : null;
   const requestedMode = validMode(params.get('mode'));
   let mode = requestedMode || validMode(localStorage.getItem(defaults.key)) || defaults.mode;
-  const wsUrl = `http://${host}:1984/api/ws?src=${SRC}`;
+  const playerUrl = () =>
+    `http://${host}:1984/stream.html?src=${SRC}&mode=${mode}&background=false`;
   const stateUrl = '/cam-state';
   const printerUrl = '/printer/objects/query?print_stats&virtual_sdcard&toolhead' +
     '&heater_bed&extruder&idle_timeout&display_status';
@@ -218,105 +216,9 @@ import '/cam/video-stream.js';
     finally { clearTimeout(t); }
   };
 
-  let player = null;
-  let lastProgressAt = Date.now();
-  let lastVideoTime = 0;
-  let lastRebuildAt = 0;
-  let lastReport = 0;
-
-  const report = (event) => {
-    try {
-      const pc = player && player.pc;
-      const v = player && player.video;
-      const info = [
-        event, mode,
-        pc ? (pc.connectionState || '-') : '-',
-        pc ? (pc.iceConnectionState || '-') : '-',
-        v ? v.readyState : '-',
-        v ? (v.paused ? 'paused' : 'playing') : '-',
-        v && v.error ? ('err' + v.error.code) : '-',
-      ].join('|');
-      console.debug('[kv-cam]', info);
-      // Access-log only diagnostic beacon; no secrets in the query string.
-      fetch(`/cam-diag?d=${encodeURIComponent(info)}`,
-        {cache: 'no-store', mode: 'no-cors'}).catch(() => {});
-    } catch { /* noop */ }
-  };
-
-  const probeLan = async () => {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 2500);
-    try {
-      await fetch(`http://192.168.1.73:1984/api/streams?src=${SRC}`,
-        {mode: 'no-cors', cache: 'no-store', signal: ac.signal});
-      return 'lan-ok';
-    } catch {
-      return 'lan-fail';
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-
-  const destroyPlayer = () => {
-    if (player) {
-      try { player.ondisconnect(); } catch { /* noop */ }
-      try { player.remove(); } catch { /* noop */ }
-      player = null;
-    }
-    feed.replaceChildren();
-  };
-
   const loadPlayer = () => {
-    destroyPlayer();
     modeBtn.textContent = mode;
-    const el = document.createElement('video-stream');
-    el.background = false;
-    el.mode = mode;
-    feed.appendChild(el);
-    el.src = wsUrl;
-    if (el.video) {
-      // Video-only stream: muted autoplay avoids the browser play-button gate.
-      el.video.muted = true;
-      el.video.playsInline = true;
-      el.video.autoplay = true;
-      el.play();
-    }
-    player = el;
-    lastProgressAt = Date.now();
-    lastVideoTime = 0;
-    lastRebuildAt = Date.now();
-    report('start');
-  };
-
-  const checkPlayer = () => {
-    if (!player || down || document.hidden) return;
-    const now = Date.now();
-    const v = player.video;
-    if (v) {
-      if (!v.paused && v.readyState >= 2 && v.currentTime !== lastVideoTime) {
-        lastVideoTime = v.currentTime;
-        lastProgressAt = now;
-        return;
-      }
-      if (v.paused) {
-        player.play();
-        if (now - lastProgressAt <= 10000) return;
-      }
-    }
-    const pc = player.pc;
-    const pcFailed = pc && (
-      pc.connectionState === 'failed' ||
-      pc.connectionState === 'disconnected' ||
-      pc.iceConnectionState === 'failed'
-    );
-    const stallMs = pcFailed ? 6000 : 15000;
-    if (now - lastProgressAt > stallMs && now - lastRebuildAt > 8000) {
-      report(pcFailed ? 'rebuild-pc' : 'rebuild-stall');
-      loadPlayer();
-    } else if (now - lastReport > 15000) {
-      lastReport = now;
-      report('state');
-    }
+    feed.src = `${playerUrl()}&t=${Date.now()}`;
   };
 
   const render = (ok, reason) => {
@@ -331,7 +233,7 @@ import '/cam/video-stream.js';
     } else {
       // Tear down the player instead of leaving a dead WebRTC/WebSocket
       // session retrying behind the scrim. Recovery creates a fresh one.
-      destroyPlayer();
+      if (feed.src !== 'about:blank') feed.src = 'about:blank';
       title.textContent = 'Camera disconnected';
       sub.textContent = `${reason} Retrying automatically.`;
       retry.hidden = false;
@@ -486,7 +388,7 @@ import '/cam/video-stream.js';
   };
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      destroyPlayer();
+      if (feed.src !== 'about:blank') feed.src = 'about:blank';
     } else {
       resume();
     }
@@ -499,12 +401,8 @@ import '/cam/video-stream.js';
   seedGcode();
   connectWS();
   fallback();
-  probeLan().then((r) => {
-    report('probe|' + r);
-  });
   setInterval(check, HEALTH_MS);
   setInterval(fallback, FALLBACK_MS);
-  setInterval(checkPlayer, 2000);
 })();
 </script>
 </body>
