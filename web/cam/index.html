@@ -7,7 +7,7 @@
 <style>
   /* One panel: status rail / video / console+vitals.
      Nothing is drawn over the picture except the offline scrim.
-     - /cam-state (klanker-vision) drives the scrim and recovery.
+     - /cam-state (klanker-klipper-vision) drives the scrim and recovery.
      - /printer and /server (same-origin Moonraker proxies) drive the readouts. */
   :root {
     color-scheme: dark;
@@ -136,11 +136,17 @@
   const host = location.hostname;
   const params = new URLSearchParams(location.search);
   const framed = window.self !== window.top;
-  // Small frames (Mainsail's dashboard webcam widget) get video only; the
-  // full-page Cam tab keeps the panel. Override with ?ui=mini / ?ui=full.
-  const wantMini = params.get('ui') === 'mini';
-  const wantFull = params.get('ui') === 'full';
-  const isCompact = () => wantMini || (!wantFull && (innerHeight < 430 || innerWidth < 520));
+  // The embedding context decides the layout explicitly:
+  //   ?ui=mini  -> Mainsail dashboard webcam widget (video only)
+  //   ?ui=full  -> Klanker Cam tab / direct page (HUD + console)
+  // Legacy embeds without ?ui are treated as mini; a direct open defaults to
+  // full. Never infer this from viewport size: phones and resized desktop
+  // windows make that guess wrong.
+  const uiParam = params.get('ui');
+  const ui = uiParam === 'mini' || uiParam === 'full'
+    ? uiParam
+    : (framed ? 'mini' : 'full');
+  document.documentElement.dataset.ui = ui;
   // MSE plays inside iframes; WebRTC needs allow="autoplay" which the parent
   // frame usually does not grant.
   let mode = params.get('mode') || localStorage.getItem('cam-mode') ||
@@ -163,11 +169,8 @@
   const title = document.getElementById('title');
   const sub = document.getElementById('sub');
   const retry = document.getElementById('retry');
-  const applyLayout = () => {
-    document.body.classList.toggle('embed', isCompact());
-  };
-  applyLayout();
-  addEventListener('resize', applyLayout);
+  document.body.dataset.ui = ui;
+  document.body.classList.toggle('embed', ui === 'mini');
 
   const modeBtn = document.getElementById('mode');
   const dot = document.getElementById('dot');
