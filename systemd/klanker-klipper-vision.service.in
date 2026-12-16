@@ -1,5 +1,5 @@
 [Unit]
-Description=Klanker Klipper Vision - Galaxy Z Fold 7 camera pipeline
+Description=Klanker Klipper Vision - camera pipeline (phone or USB webcam)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -9,7 +9,10 @@ Type=simple
 User=root
 UMask=0022
 Environment=KV_DIR=@KV_DIR@
-Environment=KV_SOURCE=scrcpy
+# auto: prefer a USB UVC webcam when one is usable, else the phone (scrcpy).
+# The choice is re-checked while running; no restart needed when the webcam
+# is plugged in or removed.
+Environment=KV_SOURCE=auto
 Environment=KV_CAMERA_ID=0
 Environment=KV_CAMERA_SIZE=1920x1080
 Environment=KV_CAMERA_FPS=30
@@ -17,6 +20,15 @@ Environment=KV_SIZE=1280x720
 Environment=KV_BITRATE=8000000
 Environment=KV_SEGMENT_SECONDS=170
 Environment=KV_SNAPSHOT_SECONDS=5
+# USB webcam (v4l2). KV_USB_DEVICE pins a node; empty means auto-detect.
+# KV_USB_FORMAT: auto (native h264 copy, else MJPG transcode).
+# KV_USB_X264_SIZE caps the MJPG transcode; the reference host is a Celeron
+# dual-core and cannot sustain 1080p x264. Raise to 1920x1080 on faster CPUs.
+Environment=KV_USB_DEVICE=
+Environment=KV_USB_FORMAT=auto
+Environment=KV_USB_SIZE=1920x1080
+Environment=KV_USB_FPS=30
+Environment=KV_USB_X264_SIZE=1280x720
 ExecStart=/usr/local/bin/klanker-klipper-vision-pipeline
 ExecStopPost=-/usr/bin/adb kill-server
 Restart=always

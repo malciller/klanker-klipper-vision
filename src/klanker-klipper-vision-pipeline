@@ -2,21 +2,28 @@
 """
 klanker-klipper-vision-pipeline
 
-Supervisor for the Galaxy Z Fold 7 camera feed.
+Supervisor for the printer camera feed (Android phone or USB webcam).
 
 Pipeline:
     scrcpy --video-source=camera (H.264/MKV)  ->  ffmpeg tee
-        or adb screenrecord (fallback)            |- UDP :5011 (go2rtc / MSE)
-                                                  |- HLS   ($KV_DIR/hls)
-                                                  |- JPEG  ($KV_DIR/snapshot.jpg)
+    USB UVC webcam (v4l2, H.264 or MJPG)   |     |- UDP :5011 (go2rtc / MSE)
+    adb screenrecord (phone fallback)      |     |- HLS   ($KV_DIR/hls)
+                                            |     |- JPEG  ($KV_DIR/snapshot.jpg)
 
-The default source is scrcpy's camera mode: it captures the Fold 7's rear
-camera directly over ADB, so the phone can stay folded/locked and the feed
-does not depend on the screen, keyguard, or camera-app UI.
+KV_SOURCE selects the input:
 
-The screenrecord source is kept as a fallback. It mirrors the display and is
-capped at 180 s per invocation, so the supervisor feeds ffmpeg back-to-back
-segments.
+    auto         (default) prefer a USB UVC webcam when one is usable and
+                 fall back to the phone (scrcpy camera mode, or screenrecord
+                 when scrcpy is missing). The choice is re-evaluated while
+                 running, so plugging the webcam in (or unplugging it)
+                 switches the feed without a restart.
+    usb          only the USB webcam; wait when none is present.
+    scrcpy       only the phone's camera over ADB. It captures the Fold 7's
+                 rear camera directly, so the phone can stay folded/locked
+                 and the feed does not depend on the screen, keyguard, or
+                 camera-app UI.
+    screenrecord phone display mirror; capped at 180 s per invocation, so
+                 the supervisor feeds ffmpeg back-to-back segments.
 
 State is published atomically in $KV_DIR/state.json for the watchdog and
 the cam page.
@@ -27,9 +34,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -61,6 +70,11 @@ SIZE = os.environ.get("KV_SIZE", "1280x720")
 CAMERA_ID = os.environ.get("KV_CAMERA_ID", "0")
 CAMERA_SIZE = os.environ.get("KV_CAMERA_SIZE", "1920x1080")
 CAMERA_FPS = os.environ.get("KV_CAMERA_FPS", "30")
+USB_DEVICE = os.environ.get("KV_USB_DEVICE", "")
+USB_FORMAT = os.environ.get("KV_USB_FORMAT", "auto").lower()
+USB_SIZE = os.environ.get("KV_USB_SIZE", "1920x1080")
+USB_FPS = os.environ.get("KV_USB_FPS", "30")
+USB_X264_SIZE = os.environ.get("KV_USB_X264_SIZE", "1280x720")
 SEGMENT_SECONDS = max(30, min(175, int(os.environ.get("KV_SEGMENT_SECONDS", "170"))))
 SNAP_EVERY = max(1, int(os.environ.get("KV_SNAPSHOT_SECONDS", "5")))
 STALL_SECONDS = max(5, int(os.environ.get("KV_STALL_SECONDS", "15")))
@@ -77,6 +91,9 @@ STARTED_AT = time.time()
 LAST_DATA = 0.0
 LAST_DEVICE_STATE = "none"
 LAST_SERIAL = ""
+ACTIVE_SOURCE = "none"  # "scrcpy" | "screenrecord" | "usb" | "none"
+ACTIVE_CAM: tuple[str, str] | None = None  # (devnode, name) when usb
+_warned_nodes: set[str] = set()
 
 
 def adb_env() -> dict:
@@ -138,20 +155,176 @@ def mask_serial(serial):
     return "*" * max(0, len(serial) - 4) + serial[-4:]
 
 
+V4L_SYS = Path("/sys/class/video4linux")
+
+
+def detect_usb_camera() -> tuple[str, str] | None:
+    """Return (devnode, name) of the first usable USB UVC webcam, else None.
+
+    udev does not run inside this container, so when the host kernel has
+    bound a UVC device (and the LXC device policy allows it) the /dev node
+    is created here from sysfs. Stays quiet: this is polled while running.
+    """
+    if USB_DEVICE:
+        node = Path(USB_DEVICE)
+        if node.exists():
+            return str(node), USB_DEVICE.rsplit("/", 1)[-1]
+        return None
+    try:
+        entries = sorted(V4L_SYS.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    for entry in entries:
+        # Only cameras attached over USB; skips SoC/platform pipelines.
+        # USB camera sysfs paths look like .../usb1/1-1/1-1:1.0/video4linux/video0
+        # or /sys/bus/usb/devices/1-1:1.0/video4linux/video0.
+        try:
+            if not re.search(r"/usb\d*/", str(entry.joinpath("device").resolve())):
+                continue
+            name = entry.joinpath("name").read_text().strip()
+            major, minor = (int(x) for x in entry.joinpath("dev").read_text().split(":"))
+        except (OSError, ValueError):
+            continue
+        node = Path("/dev") / entry.name
+        if not node.exists():
+            try:
+                os.mknod(node, 0o666 | stat.S_IFCHR, os.makedev(major, minor))
+            except OSError as exc:
+                if str(node) not in _warned_nodes:
+                    _warned_nodes.add(str(node))
+                    LOG.warning(
+                        "%s exists in sysfs (%s) but %s cannot be created (%s); "
+                        "allow the video device for this LXC on the PVE host "
+                        "(see README, USB webcam section)",
+                        entry, name, node, exc,
+                    )
+                continue
+        try:
+            fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError as exc:
+            if str(node) not in _warned_nodes:
+                _warned_nodes.add(str(node))
+                LOG.warning("%s present but not openable (%s)", node, exc)
+            continue
+        return str(node), name or entry.name
+    return None
+
+
+def probe_v4l2(node: str) -> dict[str, list[str]]:
+    """Map capture formats ffmpeg sees on the webcam: {"mjpeg": ["1920x1080", ...]}.
+
+    Keys are ffmpeg -input_format names; the v4l2 fourcc shown by
+    -list_formats ("MJPG") is normalized ("mjpeg").
+    """
+    formats: dict[str, list[str]] = {}
+    fourcc = {"mjpg": "mjpeg", "mjpeg": "mjpeg", "h264": "h264", "hevx": "h264"}
+    section = ""
+    try:
+        proc = subprocess.run(
+            # -list_formats prints at info level; keep the default loglevel.
+            [FFMPEG, "-hide_banner",
+             "-f", "v4l2", "-list_formats", "all", "-i", node],
+            capture_output=True, text=True, timeout=15,
+        )
+    except Exception:  # noqa: BLE001 - probing is best-effort
+        return formats
+    for line in proc.stdout.splitlines():
+        s = line.strip().lstrip("*").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if "available" in low:
+            section = "raw" if "raw" in low else "compressed"
+            continue
+        parts = s.split()
+        if section == "compressed" and len(parts) >= 2 and re.match(r"^\d+x\d+$", parts[-1]):
+            name = fourcc.get(parts[0].lower(), parts[0].lower())
+            sizes = formats.setdefault(name, [])
+            if parts[-1] not in sizes:
+                sizes.append(parts[-1])
+        elif section == "raw" and len(parts) == 1 and re.match(r"^\d+x\d+$", parts[0]):
+            sizes = formats.setdefault("raw", [])
+            if parts[0] not in sizes:
+                sizes.append(parts[0])
+    return formats
+
+
+def usb_plan(node: str) -> dict:
+    """Decide how to capture the webcam.
+
+    Native H.264 is copied (cheap, like the phone path). Anything else is
+    transcoded to H.264 with x264 ultrafast at USB_X264_SIZE, because the
+    Celeron-class host cannot sustain a 1080p transcode.
+    """
+    formats = probe_v4l2(node)
+    order = [USB_FORMAT] if USB_FORMAT != "auto" else ["h264", "mjpeg", "raw"]
+    pixels = lambda size: int(size.split("x")[0]) * int(size.split("x")[1])  # noqa: E731
+    for fmt in order:
+        key = fmt
+        fourcc = fmt
+        if fmt == "raw":
+            key, fourcc = "raw", "yuyv"
+        sizes = formats.get(key) or []
+        if not sizes:
+            continue
+        size = USB_SIZE if USB_SIZE in sizes else max(sizes, key=pixels)
+        plan = {"fmt": fourcc, "size": size, "fps": USB_FPS, "transcode": fmt != "h264"}
+        if plan["transcode"]:
+            plan["x264_size"] = USB_X264_SIZE
+        LOG.info(
+            "webcam plan: %s %s@%s%s",
+            fourcc, size, USB_FPS,
+            f" -> x264 {USB_X264_SIZE}" if plan["transcode"] else " (copy)",
+        )
+        return plan
+    LOG.warning("no usable v4l2 format on %s (saw %s); trying mjpeg 1280x720", node, formats)
+    return {"fmt": "mjpeg", "size": "1280x720", "fps": USB_FPS,
+            "transcode": True, "x264_size": USB_X264_SIZE}
+
+
+def resolve_source() -> tuple[str, tuple[str, str] | None]:
+    """Map KV_SOURCE to the source that should stream right now."""
+    if SOURCE == "usb":
+        return "usb", detect_usb_camera()
+    if SOURCE in ("scrcpy", "screenrecord"):
+        return SOURCE, None
+    if SOURCE == "auto":
+        cam = detect_usb_camera()
+        if cam:
+            return "usb", cam
+    if Path(SCRCPY).exists():
+        return "scrcpy", None
+    return "screenrecord", None
+
+
+def set_active(kind: str, cam: tuple[str, str] | None) -> None:
+    global ACTIVE_SOURCE, ACTIVE_CAM
+    ACTIVE_SOURCE = kind
+    ACTIVE_CAM = cam
+
+
+def active_label() -> str:
+    if ACTIVE_SOURCE == "usb":
+        return f"USB webcam ({ACTIVE_CAM[1]})" if ACTIVE_CAM else "USB webcam"
+    return "Galaxy Z Fold 7"
+
+
 def write_state(online: bool, device_state: str = LAST_DEVICE_STATE, **extra) -> None:
     now = time.time()
     try:
         snap_age = round(now - SNAPSHOT_FILE.stat().st_mtime, 2)
     except OSError:
         snap_age = None
-    if SOURCE == "scrcpy":
+    if ACTIVE_SOURCE in ("scrcpy", "usb"):
         frame_age = snap_age
     else:
         frame_age = round(now - LAST_DATA, 2) if LAST_DATA else None
     doc = {
         "online": bool(online),
         "captured_fps": 30 if online else 0,
-        "source": "Galaxy Z Fold 7",
+        "source": active_label(),
+        "kind": "usb" if ACTIVE_SOURCE == "usb" else "phone",
         "serial": mask_serial(LAST_SERIAL),
         "device_state": device_state,
         "frame_age": frame_age,
@@ -173,7 +346,7 @@ def state_loop() -> None:
         now = time.time()
         online = False
         if STREAM_ACTIVE:
-            if SOURCE == "scrcpy":
+            if ACTIVE_SOURCE in ("scrcpy", "usb"):
                 try:
                     online = (now - SNAPSHOT_FILE.stat().st_mtime) < (SNAP_EVERY * 4 + 5)
                 except OSError:
@@ -189,7 +362,7 @@ def state_loop() -> None:
 
 def setup_device() -> None:
     """Best-effort phone prep. Never fatal: the stream can still work."""
-    if SOURCE == "scrcpy":
+    if ACTIVE_SOURCE == "scrcpy":
         # Camera mode is independent of the display/keyguard. Do not wake or
         # launch the camera app: that would fight scrcpy for the camera.
         LOG.info("scrcpy camera source: no screen interaction needed")
@@ -255,7 +428,7 @@ def setup_device() -> None:
 
 def start_ffmpeg() -> subprocess.Popen:
     udp_url = f"udp://{UDP}?pkt_size=1316&buffer_size=2097152"
-    if SOURCE == "scrcpy":
+    if ACTIVE_SOURCE == "scrcpy":
         fflags = "+genpts"
         input_args = ["-f", "matroska", "-i", str(FIFO_FILE)]
     else:
@@ -323,6 +496,92 @@ def start_ffmpeg() -> subprocess.Popen:
     return subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=None,
+        bufsize=0,
+        start_new_session=True,
+    )
+
+
+def start_ffmpeg_usb(node: str, plan: dict) -> subprocess.Popen:
+    """ffmpeg tee for a v4l2 webcam: native H.264 is copied, else x264."""
+    udp_url = f"udp://{UDP}?pkt_size=1316&buffer_size=2097152"
+    input_args = [
+        "-f", "v4l2",
+        "-input_format", plan["fmt"],
+        "-video_size", plan["size"],
+        "-framerate", str(plan["fps"]),
+        "-i", node,
+    ]
+    enc = ["-c:v", "copy"]
+    if plan.get("transcode"):
+        enc = [
+            "-vf", f"scale={plan['x264_size'].replace('x', ':')},fps={plan['fps']}",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-tune", "zerolatency",
+            "-g", str(max(1, int(plan["fps"]))),
+            "-bf", "0",
+            "-b:v", BITRATE,
+            "-maxrate", BITRATE,
+            "-bufsize", str(int(float(BITRATE)) * 2),
+        ]
+    cmd = [
+        FFMPEG,
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-y",
+        "-fflags",
+        "nobuffer+genpts",
+        "-flags",
+        "low_delay",
+        *input_args,
+        # 1) low-latency copy for go2rtc
+        "-map",
+        "0:v:0",
+        *enc,
+        "-f",
+        "mpegts",
+        "-mpegts_flags",
+        "+resend_headers",
+        "-muxdelay",
+        "0",
+        "-muxpreload",
+        "0",
+        udp_url,
+        # 2) HLS for the health probe / direct clients
+        "-map",
+        "0:v:0",
+        *enc,
+        "-f",
+        "hls",
+        "-hls_time",
+        "1",
+        "-hls_list_size",
+        "6",
+        "-hls_flags",
+        "delete_segments+omit_endlist",
+        "-hls_segment_filename",
+        str(HLS_DIR / "seg%05d.ts"),
+        str(HLS_DIR / "index.m3u8"),
+        # 3) fresh JPEG for klanker-timelapse
+        "-map",
+        "0:v:0",
+        "-vf",
+        f"fps=1/{SNAP_EVERY},scale=1280:-2",
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "4",
+        "-update",
+        "1",
+        str(SNAPSHOT_FILE),
+    ]
+    LOG.info("starting ffmpeg (usb %s)", node)
+    return subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=None,
         bufsize=0,
@@ -457,10 +716,12 @@ def main() -> int:
 
     KV_DIR.mkdir(parents=True, exist_ok=True)
     HLS_DIR.mkdir(parents=True, exist_ok=True)
-    if SOURCE == "scrcpy" and not Path(SCRCPY).exists():
-        LOG.error("scrcpy not found at %s; falling back to screenrecord", SCRCPY)
-        SOURCE = "screenrecord"
+    kind, cam = resolve_source()
+    if SOURCE == "auto" and kind != "usb" and not Path(SCRCPY).exists():
+        LOG.warning("scrcpy not found at %s; using screenrecord", SCRCPY)
         LAUNCH_CAMERA = True
+    set_active(kind, cam)
+    LOG.info("camera source: %s", active_label())
     threading.Thread(target=state_loop, name="kv-state", daemon=True).start()
 
     ff: subprocess.Popen | None = None
@@ -472,6 +733,43 @@ def main() -> int:
 
     try:
         while not STOP:
+            # Re-evaluate the source every pass: in "auto" mode plugging the
+            # USB webcam in (or pulling it) switches the feed live.
+            kind, cam = resolve_source()
+            if kind != ACTIVE_SOURCE or (kind == "usb" and cam != ACTIVE_CAM):
+                if kind != ACTIVE_SOURCE:
+                    LOG.info("camera source switch: %s -> %s", ACTIVE_SOURCE, kind)
+                set_active(kind, cam)
+                LAST_DEVICE_STATE = "device" if kind == "usb" else LAST_DEVICE_STATE
+
+            if kind == "usb":
+                if cam is None:
+                    STREAM_ACTIVE = False
+                    if time.time() - last_device_log > 30:
+                        LOG.warning("waiting for USB webcam (KV_SOURCE=usb)")
+                        last_device_log = time.time()
+                    time.sleep(3)
+                    continue
+                LAST_DEVICE_STATE = "device"
+                node = cam[0]
+                try:
+                    SNAPSHOT_FILE.unlink()
+                except FileNotFoundError:
+                    pass
+                ff = start_ffmpeg_usb(node, usb_plan(node))
+                STREAM_ACTIVE = ff.poll() is None
+                while not STOP and ff.poll() is None:
+                    time.sleep(1)
+                    if resolve_source()[0] != "usb":
+                        break
+                STREAM_ACTIVE = False
+                stop_proc(ff, "ffmpeg")
+                ff = None
+                if STOP:
+                    break
+                time.sleep(2)
+                continue
+
             serial, state = device_status()
             LAST_DEVICE_STATE = state
             if state != "device":
@@ -493,7 +791,7 @@ def main() -> int:
                 setup_device()
                 prepared_serial = serial or ""
 
-            if SOURCE == "scrcpy":
+            if kind == "scrcpy":
                 # Camera mode: scrcpy writes a live Matroska stream into a
                 # FIFO; ffmpeg reads it and produces UDP/HLS/JPEG. Both
                 # processes are restarted together, because closing the FIFO
@@ -512,6 +810,10 @@ def main() -> int:
                 STREAM_ACTIVE = True
                 while not STOP and ff.poll() is None and sc.poll() is None:
                     time.sleep(1)
+                    # A webcam appearing (auto mode) tears the phone feed down
+                    # so the outer loop can switch sources.
+                    if resolve_source()[0] != "scrcpy":
+                        break
                 STREAM_ACTIVE = False
                 stop_proc(sc, "scrcpy")
                 stop_proc(ff, "ffmpeg")

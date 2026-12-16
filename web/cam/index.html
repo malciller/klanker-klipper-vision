@@ -245,8 +245,9 @@
     if (st.status !== 'fulfilled') return render(false, 'Vision pipeline unreachable.');
     const s = st.value;
     if (!s.online || !(s.captured_fps > 0)) {
+      const what = s.kind === 'usb' ? 'Webcam' : 'Phone';
       const why = s.device_state && s.device_state !== 'device'
-        ? `Phone is ${s.device_state}.` : 'Camera is not sending frames.';
+        ? `${what} is ${s.device_state}.` : 'Camera is not sending frames.';
       return render(false, why);
     }
     if (s.frame_age != null && s.frame_age > 10) return render(false, 'Camera is not sending frames.');
