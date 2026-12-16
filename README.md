@@ -114,6 +114,7 @@ Set these in the unit's `Environment=` lines, or override the whole set with
 | `KV_USB_SIZE` | `1920x1080` | preferred capture size |
 | `KV_USB_FPS` | `30` | capture framerate |
 | `KV_USB_X264_SIZE` | `1280x720` | transcode cap for MJPG-only webcams |
+| `KV_FLIP` | unset | mount orientation fix: `180` (inverted), `hflip`, or `vflip` |
 | `KV_CAMERA_ID` | `0` | Camera2 id; `0` is the logical rear camera |
 | `KV_CAMERA_SIZE` | `1920x1080` | sensor capture |
 | `KV_CAMERA_FPS` | `30` | sensor capture |
@@ -172,6 +173,15 @@ take effect):
 
 After that, `journalctl -u klanker-klipper-vision -f` should show
 `camera source switch: scrcpy -> usb` and a `webcam plan:` line.
+
+A webcam mounted inverted or mirrored — hanging from the top crossbar like
+on the reference host — can be corrected with `KV_FLIP=180` (or `hflip` /
+`vflip`). Set it in a drop-in (`/etc/systemd/system/
+klanker-klipper-vision.service.d/flip.conf`) so re-running `install.sh`
+does not wipe it. Flipping needs decoded frames, so a webcam that would
+normally be stream-copied is transcoded instead. On the phone paths the
+live tee stays a copy (no re-encode); there `KV_FLIP` only flips the
+snapshot JPEGs.
 
 ## 7. Verification
 

@@ -75,6 +75,29 @@ USB_FORMAT = os.environ.get("KV_USB_FORMAT", "auto").lower()
 USB_SIZE = os.environ.get("KV_USB_SIZE", "1920x1080")
 USB_FPS = os.environ.get("KV_USB_FPS", "30")
 USB_X264_SIZE = os.environ.get("KV_USB_X264_SIZE", "1280x720")
+# KV_FLIP corrects a camera mounted inverted or mirrored, e.g. a webcam
+# hanging upside-down from the frame crossbar. "" / "none" disables it,
+# "180" rotates half a turn, "hflip" / "vflip" mirror one axis.
+FLIP_MODES = {
+    "": "",
+    "none": "",
+    "off": "",
+    "180": "hflip,vflip",
+    "hflip": "hflip",
+    "vflip": "vflip",
+}
+_FLIP = os.environ.get("KV_FLIP", "").strip().lower()
+FLIP_VF = FLIP_MODES.get(_FLIP)
+if FLIP_VF is None:
+    logging.warning("unknown KV_FLIP=%r; ignoring", _FLIP)
+    FLIP_VF = ""
+
+
+def with_flip(*filters: str) -> str:
+    """Join the KV_FLIP correction in front of an ffmpeg -vf filter chain."""
+    return ",".join(f for f in (FLIP_VF, *filters) if f)
+
+
 SEGMENT_SECONDS = max(30, min(175, int(os.environ.get("KV_SEGMENT_SECONDS", "170"))))
 SNAP_EVERY = max(1, int(os.environ.get("KV_SNAPSHOT_SECONDS", "5")))
 STALL_SECONDS = max(5, int(os.environ.get("KV_STALL_SECONDS", "15")))
@@ -431,6 +454,14 @@ def setup_device() -> None:
 
 def start_ffmpeg() -> subprocess.Popen:
     udp_url = f"udp://{UDP}?pkt_size=1316&buffer_size=2097152"
+    if FLIP_VF:
+        # The phone paths tee H.264 straight through to go2rtc/HLS; a filter
+        # would need a re-encode this path deliberately avoids.
+        LOG.warning(
+            "KV_FLIP set: the %s live stream is copied without re-encode, "
+            "so only snapshots get flipped",
+            ACTIVE_SOURCE,
+        )
     if ACTIVE_SOURCE == "scrcpy":
         fflags = "+genpts"
         input_args = ["-f", "matroska", "-i", str(FIFO_FILE)]
@@ -486,7 +517,7 @@ def start_ffmpeg() -> subprocess.Popen:
         "-map",
         "0:v:0",
         "-vf",
-        f"fps=1/{SNAP_EVERY},scale=1280:-2",
+        with_flip(f"fps=1/{SNAP_EVERY}", "scale=1280:-2"),
         "-c:v",
         "mjpeg",
         "-q:v",
@@ -509,6 +540,10 @@ def start_ffmpeg() -> subprocess.Popen:
 def start_ffmpeg_usb(node: str, plan: dict) -> subprocess.Popen:
     """ffmpeg tee for a v4l2 webcam: native H.264 is copied, else x264."""
     udp_url = f"udp://{UDP}?pkt_size=1316&buffer_size=2097152"
+    if FLIP_VF and not plan.get("transcode"):
+        # Filters need decoded frames: a flipped feed cannot be stream-copied.
+        LOG.info("KV_FLIP set: transcoding %s instead of copying", node)
+        plan = {**plan, "transcode": True, "x264_size": USB_X264_SIZE}
     input_args = [
         "-f", "v4l2",
         "-input_format", plan["fmt"],
@@ -522,7 +557,11 @@ def start_ffmpeg_usb(node: str, plan: dict) -> subprocess.Popen:
             # MJPEG/UVC often decodes to YUV 4:2:2 (full range). Browsers only
             # decode H.264 4:2:0, so force yuv420p or WebRTC/MSE get 4:2:2.
             "-vf",
-            f"scale={plan['x264_size'].replace('x', ':')},fps={plan['fps']},format=yuv420p",
+            with_flip(
+                f"scale={plan['x264_size'].replace('x', ':')}",
+                f"fps={plan['fps']}",
+                "format=yuv420p",
+            ),
             "-pix_fmt", "yuv420p",
             "-c:v", "libx264",
             "-preset", "ultrafast",
@@ -576,7 +615,7 @@ def start_ffmpeg_usb(node: str, plan: dict) -> subprocess.Popen:
         "-map",
         "0:v:0",
         "-vf",
-        f"fps=1/{SNAP_EVERY},scale=1280:-2",
+        with_flip(f"fps=1/{SNAP_EVERY}", "scale=1280:-2"),
         "-c:v",
         "mjpeg",
         "-q:v",
