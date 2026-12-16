@@ -239,11 +239,32 @@ The page must be served from the same origin as Mainsail. Do not derive the
 layout from the viewport size: a phone showing the full page is small, and a
 desktop widget can be wide.
 
-The cam page embeds go2rtc's `stream.html` player in an iframe with
-`background=false`. The full page defaults to WebRTC, while the dashboard
-widget defaults to `mse`. The HUD mode button cycles `webrtc → mse`.
-The outer page tears down/recreates the iframe when the source drops, the tab
-is hidden/shown, or the browser comes back online.
+The cam page embeds go2rtc's `stream.html` player in a non-interactive iframe
+(`inert`, no pointer events, no native video controls) with `background=false`.
+The full page defaults to WebRTC, while the dashboard widget defaults to
+`mse`. The HUD mode button cycles `webrtc → mse`. The outer page destroys the
+old iframe and creates a fresh element when the source drops, the tab is
+hidden/shown, `pagehide`/`pageshow` restores it, or the browser comes back
+online; a 2 s watchdog also rebuilds the player if its video stops advancing
+or reports an error.
+
+The page loads go2rtc through a same-origin `/go2rtc/` nginx proxy, not
+directly on port 1984. go2rtc rejects cross-origin WebSocket connections, so
+each nginx server that serves `/cam/` (the `:80`/`:81` Mainsail sites and the
+`klanker-3d` site) needs:
+
+```nginx
+location /go2rtc/ {
+    proxy_pass http://127.0.0.1:1984/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 86400;
+    proxy_send_timeout 86400;
+    proxy_buffering off;
+}
+```
 
 ## 10. Troubleshooting
 
@@ -257,6 +278,7 @@ is hidden/shown, or the browser comes back online.
 | `mknod ... Operation not permitted` in the log | `lxc.cgroup2.devices.allow` | add `c 81:* rwm` on the host and reboot the container |
 | Frame jumps or refocuses mid-print | camera id | pin a physical sensor: `KV_CAMERA_ID=3` (ultrawide, fixed focus) |
 | Stream runs a minute behind, then freezes | go2rtc `bytes_recv` | producer stall; the go2rtc watchdog should restart it, otherwise `systemctl restart go2rtc` |
+| Cam player shows "error", go2rtc logs `origin not allowed` | `/go2rtc/` nginx location on the view host | add the same-origin proxy shown in section 9; do not point the page at `:1984` directly |
 | Cam page 404 | web server root | the page is served from the host web root, not from the container |
 
 ## 11. Files

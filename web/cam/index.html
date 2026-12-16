@@ -54,7 +54,9 @@
 
   /* ---- video ---- */
   #video { position: relative; min-height: 0; background: #000; }
-  #feed { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  /* Video-only: never a focusable/clickable player surface. */
+  #feed { position: absolute; inset: 0; width: 100%; height: 100%; border: 0;
+    pointer-events: none; }
 
   /* ---- footer: console + progress ---- */
   #foot { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto;
@@ -111,7 +113,7 @@
   </header>
 
   <main id="video">
-    <iframe id="feed" title="Printer camera" allow="autoplay; fullscreen"></iframe>
+    <iframe id="feed" title="Printer camera" allow="autoplay" tabindex="-1" inert></iframe>
     <div id="badge">Offline</div>
     <div id="scrim">
       <div class="box">
@@ -133,7 +135,9 @@
 <script>
 (() => {
   const SRC = 'printer';
-  const host = location.hostname;
+  // go2rtc is reverse-proxied under this origin by nginx so the player's
+  // WebSocket passes go2rtc's same-origin check on :80 and :81.
+  const GO2RTC = '/go2rtc';
   const params = new URLSearchParams(location.search);
   const framed = window.self !== window.top;
   // The embedding context decides the layout explicitly:
@@ -159,12 +163,12 @@
   const requestedMode = validMode(params.get('mode'));
   let mode = requestedMode || validMode(localStorage.getItem(defaults.key)) || defaults.mode;
   const playerUrl = () =>
-    `http://${host}:1984/stream.html?src=${SRC}&mode=${mode}&background=false`;
+    `${GO2RTC}/stream.html?src=${SRC}&mode=${mode}&background=false`;
   const stateUrl = '/cam-state';
   const printerUrl = '/printer/objects/query?print_stats&virtual_sdcard&toolhead' +
     '&heater_bed&extruder&idle_timeout&display_status';
   const gcodeUrl = '/server/gcode_store?count=24';
-  const go2rtcUrl = `http://${host}:1984/api/streams?src=${SRC}`;
+  const go2rtcUrl = `${GO2RTC}/api/streams?src=${SRC}`;
   const OBJECTS = {
     toolhead: null, heater_bed: null, extruder: null, print_stats: null,
     virtual_sdcard: null, idle_timeout: null, display_status: null,
@@ -173,7 +177,8 @@
   const FALLBACK_MS = 5000;
 
   const stage = document.getElementById('stage');
-  const feed = document.getElementById('feed');
+  const feedHost = document.getElementById('video');
+  let feed = document.getElementById('feed');
   const title = document.getElementById('title');
   const sub = document.getElementById('sub');
   const retry = document.getElementById('retry');
@@ -216,9 +221,64 @@
     finally { clearTimeout(t); }
   };
 
+  // go2rtc is same-origin behind /go2rtc/, so strip the native video
+  // controls as soon as its player mounts too (inert + pointer-events also
+  // keep the iframe from receiving clicks, focus, or keyboard input).
+  const lockFeed = (frame) => {
+    try {
+      const doc = frame.contentDocument;
+      if (!doc || !doc.documentElement) return;
+      doc.documentElement.style.pointerEvents = 'none';
+      const lock = () => {
+        for (const v of doc.querySelectorAll('video')) {
+          v.controls = false;
+          v.disablePictureInPicture = true;
+          v.style.pointerEvents = 'none';
+        }
+      };
+      lock();
+      new MutationObserver(lock)
+        .observe(doc.documentElement, { childList: true, subtree: true });
+    } catch { /* cross-origin fallback: CSS + inert still apply */ }
+  };
+
+  let playerSeq = 0;
+  let playerLoadedAt = 0;
+  let lastProgressAt = 0;
+  let lastVideoTime = -1;
+  let lastRebuildAt = 0;
+  const PLAYER_STALL_MS = 8000;
+  const PLAYER_REBUILD_MIN_MS = 4000;
+
+  // Always replace the iframe node, never reuse/navigate an old one. This
+  // drops any half-open WebRTC peer or MSE pipeline left behind by a tab
+  // switch or bfcache restore.
+  const destroyPlayer = () => {
+    if (!feed) return;
+    const old = feed;
+    feed = null;
+    try { old.src = 'about:blank'; } catch { /* noop */ }
+    old.remove();
+  };
+
   const loadPlayer = () => {
     modeBtn.textContent = mode;
-    feed.src = `${playerUrl()}&t=${Date.now()}`;
+    destroyPlayer();
+    const frame = document.createElement('iframe');
+    frame.id = 'feed';
+    frame.title = 'Printer camera';
+    frame.setAttribute('allow', 'autoplay');
+    frame.tabIndex = -1;
+    frame.setAttribute('inert', '');
+    frame.addEventListener('load', () => lockFeed(frame));
+    const now = Date.now();
+    frame.src = `${playerUrl()}&t=${now}-${++playerSeq}`;
+    feedHost.insertBefore(frame, feedHost.firstChild);
+    feed = frame;
+    playerLoadedAt = now;
+    lastProgressAt = now;
+    lastVideoTime = -1;
+    lastRebuildAt = now;
   };
 
   const render = (ok, reason) => {
@@ -229,11 +289,11 @@
     if (ok) {
       title.textContent = '';
       sub.textContent = '';
-      if (came_back) loadPlayer();
+      if (came_back && !feed) loadPlayer();
     } else {
       // Tear down the player instead of leaving a dead WebRTC/WebSocket
       // session retrying behind the scrim. Recovery creates a fresh one.
-      if (feed.src !== 'about:blank') feed.src = 'about:blank';
+      destroyPlayer();
       title.textContent = 'Camera disconnected';
       sub.textContent = `${reason} Retrying automatically.`;
       retry.hidden = false;
@@ -372,6 +432,48 @@
     } catch { /* noop */ }
   };
 
+  const playerVideo = () => {
+    if (!feed) return null;
+    try {
+      const doc = feed.contentDocument;
+      return doc ? doc.querySelector('video') : null;
+    } catch { return null; }
+  };
+
+  const rebuildPlayer = (why) => {
+    const now = Date.now();
+    if (document.hidden || down) return;
+    if (now - lastRebuildAt < PLAYER_REBUILD_MIN_MS) return;
+    console.debug('[kv-cam] rebuilding player:', why);
+    loadPlayer();
+  };
+
+  const checkPlayer = () => {
+    if (document.hidden || down) return;
+    if (!feed) { rebuildPlayer('missing iframe'); return; }
+    const now = Date.now();
+    if (now - lastRebuildAt < PLAYER_REBUILD_MIN_MS) return;
+    const v = playerVideo();
+    if (!v) {
+      if (now - playerLoadedAt > PLAYER_STALL_MS) rebuildPlayer('no video element');
+      return;
+    }
+    if (v.error) {
+      rebuildPlayer(`video error ${v.error.code}`);
+      return;
+    }
+    const frameReady = v.readyState >= 2 && v.videoWidth > 0;
+    const moving = !v.paused && !v.ended && v.currentTime !== lastVideoTime;
+    if (frameReady && moving) {
+      lastVideoTime = v.currentTime;
+      lastProgressAt = now;
+      return;
+    }
+    if (now - lastProgressAt > PLAYER_STALL_MS) {
+      rebuildPlayer(v.paused ? 'video paused' : 'video stalled');
+    }
+  };
+
   modeBtn.addEventListener('click', () => {
     const i = MODES.indexOf(mode);
     mode = MODES[(i + 1) % MODES.length];
@@ -383,18 +485,20 @@
   // A suspended tab or a network blip can leave a half-open WebRTC peer.
   // Drop it when hidden and always build a fresh player when we come back.
   const resume = () => {
+    if (document.hidden) return;
     loadPlayer();
     check();
     fallback();
   };
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      if (feed.src !== 'about:blank') feed.src = 'about:blank';
+      destroyPlayer();
     } else {
       resume();
     }
   });
   window.addEventListener('online', resume);
+  window.addEventListener('pagehide', destroyPlayer);
   window.addEventListener('pageshow', (ev) => { if (ev.persisted) resume(); });
 
   loadPlayer();
@@ -403,6 +507,7 @@
   connectWS();
   fallback();
   setInterval(check, HEALTH_MS);
+  setInterval(checkPlayer, 2000);
   setInterval(fallback, FALLBACK_MS);
 })();
 </script>

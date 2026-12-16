@@ -214,12 +214,14 @@ def detect_usb_camera() -> tuple[str, str] | None:
 def probe_v4l2(node: str) -> dict[str, list[str]]:
     """Map capture formats ffmpeg sees on the webcam: {"mjpeg": ["1920x1080", ...]}.
 
-    Keys are ffmpeg -input_format names; the v4l2 fourcc shown by
-    -list_formats ("MJPG") is normalized ("mjpeg").
+    Keys are the names accepted by ffmpeg's v4l2 -input_format option
+    (mjpeg, h264, yuyv422, ...). ffmpeg logs -list_formats to stderr as one
+    line per format, with every supported size on that line, e.g.:
+
+        [video4linux2,v4l2 @ ...] Compressed: mjpeg : Motion-JPEG : 1920x1080 1280x720
+        [video4linux2,v4l2 @ ...] Raw       : yuyv422 : YUYV 4:2:2 : 640x480
     """
     formats: dict[str, list[str]] = {}
-    fourcc = {"mjpg": "mjpeg", "mjpeg": "mjpeg", "h264": "h264", "hevx": "h264"}
-    section = ""
     try:
         proc = subprocess.run(
             # -list_formats prints at info level; keep the default loglevel.
@@ -229,25 +231,24 @@ def probe_v4l2(node: str) -> dict[str, list[str]]:
         )
     except Exception:  # noqa: BLE001 - probing is best-effort
         return formats
-    for line in proc.stdout.splitlines():
-        s = line.strip().lstrip("*").strip()
-        if not s:
+    text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    for line in text.splitlines():
+        # Ignore the ffmpeg context prefix, then split:
+        #   Compressed: mjpeg : Motion-JPEG : 1920x1080 1280x720 ...
+        body = line.rsplit("] ", 1)[-1].strip().lstrip("*").strip()
+        parts = [p.strip() for p in body.split(":")]
+        if len(parts) < 3 or parts[0].lower() not in ("compressed", "raw"):
             continue
-        low = s.lower()
-        if "available" in low:
-            section = "raw" if "raw" in low else "compressed"
-            continue
-        parts = s.split()
-        if section == "compressed" and len(parts) >= 2 and re.match(r"^\d+x\d+$", parts[-1]):
-            name = fourcc.get(parts[0].lower(), parts[0].lower())
-            sizes = formats.setdefault(name, [])
-            if parts[-1] not in sizes:
-                sizes.append(parts[-1])
-        elif section == "raw" and len(parts) == 1 and re.match(r"^\d+x\d+$", parts[0]):
-            sizes = formats.setdefault("raw", [])
-            if parts[0] not in sizes:
-                sizes.append(parts[0])
-    return formats
+        name = parts[1].lower()
+        if name in ("mjpg", "mjpeg"):
+            name = "mjpeg"
+        elif name in ("hevx", "hevc"):
+            name = "hevc"
+        sizes = formats.setdefault(name, [])
+        for size in re.findall(r"\b\d+x\d+\b", ":".join(parts[3:])):
+            if size not in sizes:
+                sizes.append(size)
+    return {name: sizes for name, sizes in formats.items() if sizes}
 
 
 def usb_plan(node: str) -> dict:
@@ -258,23 +259,25 @@ def usb_plan(node: str) -> dict:
     Celeron-class host cannot sustain a 1080p transcode.
     """
     formats = probe_v4l2(node)
-    order = [USB_FORMAT] if USB_FORMAT != "auto" else ["h264", "mjpeg", "raw"]
+    if USB_FORMAT == "auto":
+        order = [fmt for fmt in ("h264", "mjpeg") if fmt in formats]
+        order += [fmt for fmt in formats if fmt not in order]
+    elif USB_FORMAT == "raw":
+        order = [fmt for fmt in formats if fmt not in ("h264", "mjpeg")]
+    else:
+        order = [{"mjpg": "mjpeg", "hevx": "hevc"}.get(USB_FORMAT, USB_FORMAT)]
     pixels = lambda size: int(size.split("x")[0]) * int(size.split("x")[1])  # noqa: E731
     for fmt in order:
-        key = fmt
-        fourcc = fmt
-        if fmt == "raw":
-            key, fourcc = "raw", "yuyv"
-        sizes = formats.get(key) or []
+        sizes = formats.get(fmt) or []
         if not sizes:
             continue
         size = USB_SIZE if USB_SIZE in sizes else max(sizes, key=pixels)
-        plan = {"fmt": fourcc, "size": size, "fps": USB_FPS, "transcode": fmt != "h264"}
+        plan = {"fmt": fmt, "size": size, "fps": USB_FPS, "transcode": fmt != "h264"}
         if plan["transcode"]:
             plan["x264_size"] = USB_X264_SIZE
         LOG.info(
             "webcam plan: %s %s@%s%s",
-            fourcc, size, USB_FPS,
+            fmt, size, USB_FPS,
             f" -> x264 {USB_X264_SIZE}" if plan["transcode"] else " (copy)",
         )
         return plan
@@ -516,7 +519,11 @@ def start_ffmpeg_usb(node: str, plan: dict) -> subprocess.Popen:
     enc = ["-c:v", "copy"]
     if plan.get("transcode"):
         enc = [
-            "-vf", f"scale={plan['x264_size'].replace('x', ':')},fps={plan['fps']}",
+            # MJPEG/UVC often decodes to YUV 4:2:2 (full range). Browsers only
+            # decode H.264 4:2:0, so force yuv420p or WebRTC/MSE get 4:2:2.
+            "-vf",
+            f"scale={plan['x264_size'].replace('x', ':')},fps={plan['fps']},format=yuv420p",
+            "-pix_fmt", "yuv420p",
             "-c:v", "libx264",
             "-preset", "ultrafast",
             "-tune", "zerolatency",
