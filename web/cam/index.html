@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Printer cam</title>
 <style>
   /* One panel: status rail / video / console+vitals.
@@ -22,24 +22,28 @@
     --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; overflow: hidden; background: #0b0d11;
-    color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  html, body { width: 100%; height: 100%; height: 100dvh; margin: 0; overflow: hidden;
+    overscroll-behavior: none; background: #0b0d11; color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { padding: env(safe-area-inset-top, 0) env(safe-area-inset-right, 0)
+               env(safe-area-inset-bottom, 0) env(safe-area-inset-left, 0); }
 
-  #stage { height: 100%; display: grid; grid-template-rows: 34px minmax(0, 1fr) auto; }
+  #stage { height: 100%; min-height: 0; display: grid;
+    grid-template-rows: 34px minmax(0, 1fr) auto; }
   /* embedded in Mainsail's webcam widget: video only */
   body.embed #stage { grid-template-rows: 1fr; }
   body.embed #hud, body.embed #foot { display: none; }
 
   /* ---- status rail ---- */
   #hud { display: flex; align-items: center; justify-content: space-between;
-    gap: 20px; padding: 0 12px; background: var(--panel);
+    gap: 20px; min-width: 0; padding: 0 12px; background: var(--panel);
     border-bottom: 1px solid var(--line);
     font: 11px/1 var(--mono); font-variant-numeric: tabular-nums; }
-  #state { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  #state { flex: 1 1 auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
   #dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); flex: none; }
-  #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #vitals { display: flex; gap: 20px; align-items: center; }
-  #right { display: flex; align-items: center; gap: 16px; }
+  #status { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #vitals { display: flex; gap: 20px; align-items: center; min-width: 0; }
+  #right { display: flex; align-items: center; gap: 16px; min-width: 0; }
   #mode { padding: 3px 7px; border: 1px solid var(--line); border-radius: 2px;
     background: transparent; color: var(--dim); font: 600 8.5px/1 var(--mono);
     letter-spacing: .14em; text-transform: uppercase; cursor: pointer; }
@@ -92,6 +96,38 @@
     font: 600 10px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase;
     cursor: pointer; }
   button:hover { background: #1e242d; border-color: #39424f; }
+
+  @media (max-width: 640px) {
+    #stage { grid-template-rows: auto minmax(0, 1fr) auto; }
+    #hud { flex-wrap: wrap; gap: 5px 10px; padding: 6px 10px; }
+    #state { flex: 1 1 100%; order: 1; }
+    #right { flex: 1 1 100%; order: 2; justify-content: space-between; gap: 10px; }
+    #vitals { flex: 1 1 auto; gap: 10px; }
+    .grp { gap: 8px; padding-left: 10px; }
+    #mode { flex: none; }
+    #foot { padding: 6px 10px 7px; }
+    #clines { max-height: 45px; font-size: 10px; }
+    .box { padding: 12px 16px; }
+    .sub { font-size: 11px; }
+  }
+  @media (max-width: 420px) {
+    .grp { display: none; }
+  }
+  @media (orientation: landscape) and (max-height: 520px) {
+    #stage { grid-template-rows: 30px minmax(0, 1fr) auto; }
+    #hud { flex-wrap: nowrap; gap: 10px; padding: 0 10px; }
+    #state { flex: 1 1 auto; order: 0; }
+    #right { flex: 0 0 auto; order: 0; gap: 10px; }
+    #vitals { flex: 0 1 auto; gap: 10px; }
+    .grp { padding-left: 10px; gap: 8px; }
+    #foot { padding: 4px 10px 5px; }
+    #clines { max-height: 32px; font-size: 10px; }
+  }
+  @media (orientation: landscape) and (max-height: 420px) {
+    .grp { display: none; }
+    #foot { padding: 0; min-height: 2px; }
+    #console { display: none; }
+  }
 </style>
 </head>
 <body>
